@@ -2048,6 +2048,111 @@ the VS Code extension behave: `docs/git-checkpoints-plan.md`.
   `FlushQueuedUiMessages()` on the `ready` handshake (also applies to `attach.added`).
 - With remote control active both are no-ops (composer/attachments locked).
 
+## Autocompact window in the context popover (2026-12-17, 1.4.5)
+- **Row "Autocompact window"** in the context breakdown (`autoCompactRow`): a select with "Auto (model default)"
+  and 100k…1M; it shows and changes **`autoCompactWindow` in `~/.claude/settings.json`** (user scope), so it
+  applies to the terminal CLI as well. web→host `autocompact.get {model}` (on every popover open — the file may
+  change outside VS) / `autocompact.set {model, value: "auto"|tokens}` → host→web `autocompact.state`
+  (`Core/AutoCompactSettings`, written via `ClaudeSettingsFiles.Update`: atomic, other keys untouched, refuses
+  invalid JSON). Applies from the next turn (each turn is a new process; an idle background-task process keeps
+  the old window).
+- **How the CLI resolves it** (read from the 2.1.332 binary — settings schema + resolver, undocumented):
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (process env or a settings file's `env`) wins → per settings file,
+  `modelSettings["<canonical model>"].autoCompactWindow` replaces that file's top-level `autoCompactWindow`
+  for the model (`/autocompact` writes there; the canonical name also matches `[1m]` / dated spellings) →
+  `"auto"` = the window tuned for the model. Values: `"auto"` or ≥ 100 000 tokens; capped at the model's
+  context size. The CLI also has a `--autocompact <auto|tokens>` flag (not used: the setting should hold in the
+  terminal too).
+- **Writing:** an existing `modelSettings` entry for the model is updated (it would shadow the top-level value);
+  otherwise the top-level key is set, and "Auto" removes it. The popover warns when the env var is set (select
+  disabled, like the CLI's own dialog) or when the solution's `.claude/settings(.local).json` overrides it.
+- `maxTokens` of the context usage = the effective window (the "/ 600k"); `autoCompactThreshold` = window − buffer
+  (33k). Verified with a local `/context` (no model call): `autoCompactWindow: 600000` → "22.6k / 600k".
+- **⏳ Not handled:** `autoCompactEnabled` (the on/off toggle lives in `~/.claude.json`, written by the CLI's
+  `/config`) — the popover only shows the threshold when it is on.
+
+## Tool card heads and bodies (2026-12-16, 1.4.5)
+- **Head** (`toolHeadLabel`): Bash/PowerShell show the model's `description` (tooltip: the full command), the
+  command only when there is none. Glob adds "in <folder>"; LS, WebFetch (URL), WebSearch/ToolSearch (query) and
+  Skill (name + args) got a label too (they used to show "running…" and then the first result line).
+- **Badges** right of the head, before the status (`toolHeadMeta` → `.tool-meta`): shells — `⏱ <timeout>` when
+  `input.timeout` is set (ms → "10m", `formatTimeout`) and "background" for `run_in_background`; Grep — `glob`,
+  `type`, `-i`, `multiline` (the head itself is just `"pattern" in <folder>`).
+- **Body** (`fillToolBody`): shells — the full command as code (`PS> ` / `$ ` prompt), then the live console /
+  output; flat inputs (all values plain: Grep, Glob, Read, WebFetch, Agent, most MCP tools …) — key/value rows
+  (`toolParamList`, friendlier names for ripgrep flags); nested inputs keep the JSON. Edit/Write keep their diff.
+- **Output** (`appendToolOutput`): now shown for **every** result, not only above 200 chars (a short
+  `git status` used to vanish — the head kept the command, the body only had the JSON input). Skipped only for a
+  successful Edit/Write (the diff says it) and for a one-line result the head already shows. Errors in red.
+- **History**: every tool message keeps `status` + `summary` (output capped at 4000 chars,
+  `ChatSession.RecordToolResult`) → a reloaded chat shows failed tools with a cross (used to be a check for all)
+  and the output when expanded. Cards replaced by a permission card have no tool message — unchanged.
+- **Permission cards** without a diff (`permInputBody`): a command shows its description, the full command and
+  its timeout instead of the raw JSON; other flat inputs as rows.
+
+## Claude shows a path or an image — `show_path` / `show_image` (2026-12-16, 1.4.5)
+- **Two model-facing MCP tools on the existing in-process server `vsbridge`** (`Core/DisplayTools`, listed by
+  `McpPermissionBridge.BuildToolsListResult` after `permission_prompt`). Not a skill: an MCP tool is available
+  in every chat of the extension automatically, with no file in the user's config. Input `{path, caption?}`;
+  `path` must be absolute (drive or UNC — the server does not know the CLI's cwd).
+  - `tools/call` is now routed by `params.name`: `show_path`/`show_image` → `DisplayTools.Handle` (validates
+    and answers with a plain text block; `isError` for a missing path, a relative path, a non-image or an
+    image over 16 MB — the model sees why and can react). Everything else stays the permission prompt.
+  - The server does **not** talk to the UI: the chat renders the card from the stream's `tool_use`
+    (`mcp__vsbridge__show_*`) and colours it from the `tool_result`.
+  - **Pre-allowed:** `--allowedTools mcp__vsbridge__show_path,mcp__vsbridge__show_image` (and a hook-side
+    auto-allow as a safety net). `--mcp-config` is now passed in **bypass** mode too (only
+    `--permission-prompt-tool` stays non-bypass), so the tools exist in every mode. `readOnlyHint` annotations.
+  - Verified 2026-12-16 against the installed CLI (local `/context` with the new server, no model call):
+    `vsbridge=connected`, tools `mcp__vsbridge__show_image` + `mcp__vsbridge__show_path` loaded. Note the
+    model also sees `mcp__vsbridge__permission_prompt` (was always the case).
+- **WebUI cards** (`showCard`, `.show-card` — deliberately not `.tool-card`: visible in Compact, never
+  collapsed): name + folder (cut from the left), caption, buttons **Open** and **Show in Explorer** (hidden
+  for folders). The folder/file icon is guessed from the extension, then fixed from the result text ("…as a
+  folder card…"). `show_image` embeds the image (max 420 px high) once the result is ok; the data comes over
+  the existing `attachment.preview` channel (`attPreviewReg[token].onResult`), click → the existing image
+  lightbox (zoom/pan). A failed call turns the card red with the reason, buttons disabled.
+- **History:** the tool message keeps `status` + `summary` of these two tools (`RecordDisplayToolResult`) so a
+  reloaded chat shows the same card (images re-load from disk; a deleted image shows "no longer available").
+- **New web→host `path.open {path, reveal?}`** (`WebViewBridge.HandleOpenPath`): folder → Explorer; file →
+  its **default program** (`reveal` → selected in Explorer). The path comes from the model, so nothing that
+  runs is shell-opened: executables/installers are only revealed (`FileOpenRouter.IsRunnableFile`), scripts
+  (`IsScriptFile`: bat/cmd/ps1/js/py/sh/…) and files without a real default program go to the VS editor
+  (`HandleOpenFile`) — no "How do you want to open this file?" chooser.
+- Mock: the demo turn shows a folder, a file and an image card (fictional SampleShop paths); `path.open`
+  answers with an info notification.
+- **⏳ To check with a real turn:** that the model picks the tools up unprompted when it makes sense (only the
+  tool descriptions steer that), and that a plan-mode turn may call them.
+
+## Toolbar button + hotkey (2026-12-16, 1.4.5; Standard toolbar 2026-12-17)
+- **Button at the end of the Standard toolbar** (`.vsct`: group `StandardToolbarGroup` 0x1032, parent
+  `guidSHLMainMenu:IDM_VS_TOOL_STANDARD`, priority 0xF000). It holds only the existing `cmdidShowChatWindow`
+  (opens/activates the chat window), placed a second time via `<CommandPlacement>` — no new command or
+  handler; shows the logo moniker.
+  - **Why not an own toolbar:** 1.4.5 shipped `<Menu type="Toolbar">` `AstrogatorToolbar` (0x1030, with
+    `DefaultDocked`). VS registered it **hidden** (DTE `CommandBars["Code Astrogator"].Visible == false`
+    after installing, verified 2026-12-17) — it only appears via View → Toolbars, so nobody sees the button.
+    The Standard toolbar is visible by default. The 0x1030/0x1031 ids are retired.
+- `ProvideMenuResource("Menus.ctmenu", 3)` (1 → 2 for the toolbar, → 3 for the Standard-toolbar move): the
+  bump makes VS re-read the command table.
+- **Hotkey Alt+C** (`<KeyBinding>` on `cmdidShowChatWindow`, scope `guidVSStd97` = Global).
+  Chosen after dumping every effective binding of the running VS 2026 via DTE (`Commands[].Bindings`,
+  German UI: `Strg`/`UMSCHALT`) plus the main-menu captions (`CommandBars["MenuBar"]`, mnemonics
+  D B A I P E G L S T W F H): Alt+C is neither bound nor a mnemonic (Jan confirmed it free in VS).
+  Ctrl+letter is fully taken (only Ctrl+Ö/Ä/Ü free); other free two-key options: Alt+J/K/M/N/O/Q/U/V/
+  X/Y/Z; chord Ctrl+K, A. A first draft used Ctrl+Shift+Alt+A — too awkward (four keys). Ctrl+C as a
+  chord prefix was rejected (would break Edit.Copy). Avoid Ctrl+Alt+letter on German layouts — it is
+  AltGr (Q=@, E=€, M=µ …). Risk: another extension adding a top-level menu with mnemonic C. Users can
+  rebind under Tools → Options → Keyboard (`View.CodeAstrogator`).
+- **Focus into the prompt field:** the command (View menu, toolbar, hotkey) opens/activates the window,
+  awaits the bridge, then `ClaudeChatWindow.FocusComposer` → WPF `WebView2.Focus()` + new host→web
+  **`composer.focus`** (no `tab` → active tab; via `PostOrQueue`, so it survives a first open). The page
+  (`focusComposer`) puts the caret at the end of the composer — unless it is disabled or a
+  modal/popover is open. The notification-click path (`ActivateChatWindow`) is unchanged.
+- **⏳ To check in VS 2026 after installing:** that the button shows at the end of the Standard toolbar (a
+  user who customized that toolbar may have to reset it or add the command via Customize); that the hotkey
+  reaches the command while the focus is inside the chat's WebView2 (it should — VS pre-translates accelerators).
+
 ## Clipboard / context menu (2026-06-03)
 - **`clipboard.paste` (web → host)** `{}` — Ctrl+V in the composer: the `paste` handling
   in app.js only intercepts file/image content (the paste event has `kind === "file"` items
@@ -2276,6 +2381,15 @@ is a **preview before the allow** — the CLI writes only on "Accept" (possibly 
   → `permission.result` to **Applied/Failed**. Applies live + persisted (role `permission`).
   Only `IsEditTool` (Edit/Write/MultiEdit/NotebookEdit); read-only keeps the normal tool card.
   The mock shows an auto-approved `Write` card in the demo turn.
+  - **Card stuck on "Approved" + spinner (fix 2026-12-16):** with "Review all edits at end of turn"
+    the hook auto-approves edits and `PostAutoApprovedEditCard` used to hop to the UI thread before
+    posting + recording the card, while the hook had already answered `allow`. With a busy UI thread
+    the CLI wrote the file and its `tool.result` arrived first → `UpgradePermissionResult` found no
+    record, the card was posted afterwards and never upgraded. Now (1) the card is posted and recorded
+    **synchronously on the MCP thread before the hook answers**; (2) a `tool.result` without a
+    recorded card is parked in `_earlyToolResults` and applied by `RecordPermissionMessage` (covers
+    the chat-decision paths, which complete the hook before recording); (3) on `ready`/`error` the
+    UI drops any leftover `.perm-spinner` (`finalizeRunningToolCards`).
 - **Parallel prompts (fix 2026-06-10):** Claude can call several tools at the same time
   (parallel tool use) → several open cards (Permission + Permission, or Permission +
   AskUserQuestion) at the same time. Bug: When **one** was answered, the other jumped to

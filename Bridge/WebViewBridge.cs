@@ -379,6 +379,15 @@ namespace CodeAstrogator.Bridge
                 case "editor.openFile":
                     HandleOpenFile(msg.Value<string>("path") ?? "");
                     break;
+                case "path.open":
+                    HandleOpenPath(msg.Value<string>("path") ?? "", msg.Value<bool?>("reveal") == true);
+                    break;
+                case "autocompact.get":
+                    PostAutoCompactState(msg.Value<string>("model"), null);
+                    break;
+                case "autocompact.set":
+                    HandleAutoCompactSet(msg.Value<string>("model"), msg["value"]);
+                    break;
                 case "whatsnew.seen":
                     _package.GetOptions().LastSeenVersion = msg.Value<string>("version") ?? GetInstalledVersion();
                     _package.SaveOptions();
@@ -869,6 +878,15 @@ namespace CodeAstrogator.Bridge
                 PostOrQueue(new JObject { ["type"] = "attach.added", ["attachments"] = attachments });
         }
 
+        /// <summary>Asks the page to focus the active tab's prompt field (toolbar button / hotkey
+        /// Alt+C). Queued until the WebUI is ready, so it also works when the window was
+        /// just opened. UI thread.</summary>
+        public void FocusComposer()
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            PostOrQueue(new JObject { ["type"] = "composer.focus" });
+        }
+
         /// <summary>
         /// Adds an editor selection to the composer as an @-reference attachment chip labelled
         /// with the file name + line range (from the editor right-click "Add selection to Claude
@@ -1225,6 +1243,91 @@ namespace CodeAstrogator.Bridge
                 if (!RevealInExplorer(path))
                     PostNotify("Could not open the file in Visual Studio: " + ex.Message, autoCloseMs: 10000);
             }
+        }
+
+        /// <summary>host→web autocompact.state — the context popover's "Autocompact window" row: the user
+        /// settings value for the model and whatever overrides it (env var, project/local settings). UI thread.</summary>
+        private void PostAutoCompactState(string? model, string? error)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            var s = AutoCompactSettings.Read(model, _package.GetSolutionDirectory());
+            var msg = new JObject
+            {
+                ["type"] = "autocompact.state",
+                ["model"] = AutoCompactSettings.CanonicalModel(model),
+                ["userWindow"] = s.UserWindow.HasValue ? (JToken)s.UserWindow.Value : JValue.CreateNull(),
+                ["perModel"] = s.UserPerModel,
+                ["overrideScope"] = s.OverrideScope,
+                ["overrideWindow"] = s.OverrideWindow.HasValue ? (JToken)s.OverrideWindow.Value : JValue.CreateNull(),
+                ["envSet"] = s.EnvSet,
+                ["envValue"] = s.EnvValue,
+                ["file"] = s.UserFile,
+            };
+            if (error != null)
+                msg["error"] = error;
+            Post(msg);
+        }
+
+        /// <summary>web→host autocompact.set {model, value: "auto" | tokens}: writes the user settings file
+        /// (~/.claude/settings.json), then answers with the new state. Applies from the next turn. UI thread.</summary>
+        private void HandleAutoCompactSet(string? model, JToken? value)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            if (!AutoCompactSettings.TryParse(value, out var window, out var parseError))
+            {
+                PostAutoCompactState(model, parseError);
+                return;
+            }
+            string? error = null;
+            try
+            {
+                if (!AutoCompactSettings.WriteUser(model, window))
+                    error = "~/.claude/settings.json is not valid JSON — left it unchanged.";
+            }
+            catch (Exception ex)
+            {
+                error = "Could not write ~/.claude/settings.json: " + ex.Message;
+            }
+            if (error != null)
+                PostNotify(error, autoCloseMs: 10000);
+            PostAutoCompactState(model, error);
+        }
+
+        /// <summary>
+        /// web→host path.open — the buttons of a show_path / show_image card. A folder opens in Explorer; a
+        /// file opens in its default program (<paramref name="reveal"/>: selected in Explorer instead). The
+        /// path comes from the model, so nothing that would RUN is shell-opened: executables/installers are
+        /// only revealed, scripts are edited in VS (<see cref="HandleOpenFile"/>). UI thread.
+        /// </summary>
+        private void HandleOpenPath(string path, bool reveal)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            path = (path ?? "").Trim();
+            if (path.Length == 0)
+                return;
+            if (System.IO.Directory.Exists(path))
+            {
+                var ok = reveal ? RevealInExplorer(path.TrimEnd('\\', '/')) : OpenWithDefaultProgram(path);
+                if (!ok)
+                    PostNotify("Could not open the folder in Explorer: " + path, autoCloseMs: 10000);
+                return;
+            }
+            if (!System.IO.File.Exists(path))
+            {
+                PostNotify("Not found: " + path, autoCloseMs: 10000);
+                return;
+            }
+            if (reveal || FileOpenRouter.IsRunnableFile(path))
+            {
+                if (!RevealInExplorer(path))
+                    PostNotify("Could not show the file in Explorer: " + path, autoCloseMs: 10000);
+                return;
+            }
+            // a script, or no real default program (no chooser dialog) → VS editor, Explorer as the last resort
+            if (FileOpenRouter.IsScriptFile(path)
+                || !FileOpenRouter.HasDefaultProgram(System.IO.Path.GetExtension(path))
+                || !OpenWithDefaultProgram(path))
+                HandleOpenFile(path);
         }
 
         /// <summary>Opens <paramref name="path"/> with its registered default program. False when the

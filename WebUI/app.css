@@ -1033,6 +1033,46 @@ button:focus { outline: none; }
    weaker than permission/write cards, which use the full accent border + tinted header */
 .tool-card.tool-ok  { border-color: var(--tool-ok-border);  background: var(--tool-ok-bg); }
 .tool-card.tool-err { border-color: var(--tool-err-border); background: var(--tool-err-bg); }
+
+/* ---- show_path / show_image: Claude shows the user a file, folder or image ----------------------
+   Not a tool card on purpose — always visible (also in Compact), never collapsed. */
+.show-card {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  margin: 6px 0;
+  font-family: var(--font-chat);
+  overflow: hidden;
+}
+.show-head { display: flex; align-items: center; gap: 8px; padding: 7px 9px; min-width: 0; }
+.show-icon { flex: 0 0 auto; display: inline-flex; color: var(--accent); }
+.show-name { flex: 0 1 auto; font-weight: 600; color: var(--text); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.show-dir { flex: 1 1 auto; min-width: 0; color: var(--text-dim); font-size: calc(11.5px * var(--fs)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.show-actions { flex: 0 0 auto; display: inline-flex; gap: 6px; }
+.show-btn {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  padding: 3px 10px;
+  font-size: calc(12px * var(--fs));
+  cursor: pointer;
+  white-space: nowrap;
+}
+.show-btn.show-open { background: var(--accent); border-color: var(--accent); color: #fff; }
+.show-btn.show-open:hover { background: var(--accent-hover); }
+.show-btn.show-reveal:hover { border-color: var(--accent); color: var(--accent); }
+.show-btn:disabled { opacity: 0.45; cursor: default; pointer-events: none; }
+.show-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+.show-caption { padding: 0 10px 8px; color: var(--text-dim); font-size: calc(12px * var(--fs)); white-space: pre-wrap; }
+.show-error { padding: 0 10px 8px; color: var(--error); font-size: calc(12px * var(--fs)); }
+.show-card.show-err { border-left-color: var(--error); }
+.show-card.show-err .show-icon { color: var(--error); }
+.show-img-wrap { padding: 0 10px 8px; }
+.show-img { display: block; max-width: 100%; max-height: 420px; height: auto; object-fit: contain; border-radius: 4px; cursor: zoom-in; }
+.show-img:hover { outline: 1px solid var(--accent); outline-offset: 2px; }
+.show-img-loading, .show-img-missing { color: var(--text-dim); font-size: calc(12px * var(--fs)); padding: 6px 0; }
 /* stopped (turn Stop / the card's own stop button) — neutral, neither success nor failure */
 .status-stopped { color: var(--text-dim); }
 .tool-card.tool-stopped { border-style: dashed; }
@@ -1078,6 +1118,9 @@ button:focus { outline: none; }
 }
 .perm-json { padding: 8px; }
 .perm-json pre { margin: 0; white-space: pre-wrap; font-size: calc(12px * var(--fs)); }
+.perm-json .tool-params { font-size: calc(12px * var(--fs)); }
+.perm-cmd-desc { font-family: var(--font-chat); color: var(--text); margin-bottom: 6px; }
+.perm-cmd-meta { font-family: var(--font-ui); color: var(--text-dim); font-size: calc(11px * var(--fs)); margin-top: 6px; }
 /* edit-review card: the diff lives in the editor, so the body is just a one-line summary */
 .perm-editreview { padding: 8px 10px; font-size: calc(12px * var(--fs)); color: var(--fg-dim); font-family: var(--font-ui); }
 .perm-actions {
@@ -1794,6 +1837,25 @@ button:disabled { cursor: not-allowed; opacity: 0.6; }
   color: var(--text-dim);
 }
 .ctx-note { margin-top: 10px; font-size: calc(11px * var(--fs)); color: var(--text-faint); }
+/* "Autocompact window" — autoCompactWindow in ~/.claude/settings.json */
+.ctx-ac { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
+.ctx-ac-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.ctx-ac-select {
+  flex: 0 0 auto;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 2px 6px;
+  font: inherit;
+  font-size: calc(12px * var(--fs));
+  cursor: pointer;
+}
+.ctx-ac-select:hover:not(:disabled), .ctx-ac-select:focus-visible { border-color: var(--accent); outline: none; }
+.ctx-ac-select:disabled { opacity: 0.6; cursor: default; }
+.ctx-ac-note { margin-top: 4px; font-size: calc(11px * var(--fs)); color: var(--text-faint); }
+.ctx-ac-note.warn { color: var(--warn); }
+.ctx-ac-note.err { color: var(--error); }
 .ctx-foot { display: flex; align-items: flex-end; justify-content: space-between; gap: 10px; }
 .ctx-foot .ctx-note { flex: 1 1 auto; min-width: 0; }
 .ctx-compact {
@@ -2589,6 +2651,35 @@ button:disabled { cursor: not-allowed; opacity: 0.6; }
   white-space: pre-wrap;
 }
 .tool-output.clamped { max-height: 180px; overflow: hidden; }
+.tool-output.is-error { color: var(--error); }
+/* Edit/Write bodies have no padding (full-width diff) — an error below the diff still needs some */
+.tool-body.has-diff .tool-output, .tool-body.has-diff .show-more { margin: 0; padding: 6px 8px; }
+
+/* Head badges: a command's timeout / background run, Grep's filters — right of the title, before the status */
+.tool-meta {
+  flex: 0 0 auto;
+  font-family: var(--font-ui);
+  font-size: calc(10.5px * var(--fs));
+  color: var(--text-dim);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 5px;
+  line-height: 16px;
+  white-space: nowrap;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Bash/PowerShell body: the full command */
+.tool-body pre.tool-cmd { color: var(--text); }
+.tool-cmd-prompt { color: var(--text-faint); user-select: none; }
+
+/* flat tool inputs as key/value rows instead of JSON */
+.tool-params { display: grid; grid-template-columns: max-content 1fr; column-gap: 12px; row-gap: 2px; }
+.tool-param { display: contents; }
+.tool-param-key { color: var(--text-dim); white-space: nowrap; }
+.tool-param-val { color: var(--text); white-space: pre-wrap; word-break: break-word; min-width: 0; }
 
 /* Live console of a running Bash/PowerShell command (tool.output). Lives in the card body below the
    command, scrolls on its own (sticks to the bottom while you are at the bottom) and keeps the

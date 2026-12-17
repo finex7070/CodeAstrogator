@@ -4,6 +4,22 @@ All notable changes to Code Astrogator are documented in this file.
 
 ---
 
+## [1.4.5] – 2026-12-17
+
+### Added
+- **Claude can show you files, folders and images right in the chat.** When Claude wants to point you to something — a build output, a report, a log folder — it shows it as a card with an **Open** button: a file opens in its default program, a folder in Windows Explorer, and **Show in Explorer** selects a file there. Images (screenshots, charts, generated textures …) appear embedded in the chat; click one to view it large and zoom in. Programs and scripts are never started from these buttons — they are shown in Explorer or opened in Visual Studio instead.
+- **Open Code Astrogator from the toolbar.** A button with the Astrogator logo at the end of Visual Studio's standard toolbar opens the chat window with one click.
+- **Keyboard shortcut Alt+C** opens Code Astrogator, or brings it to the front if it is already open. The toolbar button, the shortcut and View → Other Windows → Code Astrogator now also put the cursor straight into the prompt field, so you can start typing right away. You can change the shortcut under Tools → Options → Environment → Keyboard (command `View.CodeAstrogator`).
+- **Set the autocompact window from the context breakdown.** Click the Context meter: the new "Autocompact window" setting decides how full the context may get before Claude Code compacts the conversation — "Auto" (the default for the model) or 100k to 1M tokens. It is saved in your Claude Code settings (`~/.claude/settings.json`), so it applies in the terminal as well, from the next turn on. If an environment variable or the solution's own Claude settings override it, the breakdown says so.
+
+### Changed
+- **Clearer command cards.** A PowerShell or Bash card now shows what the command is for ("Show the branch and the changed files") instead of the raw command, plus its timeout on the right. Expanded, it shows the whole command and everything it printed — short output included, which used to be missing. Approval cards for commands show the same: what it is for, the command and its timeout.
+- **Other tool cards read better too.** Grep, Glob, Read, web fetches, agents and most MCP tools list their settings as plain rows instead of JSON; Grep shows its file filter and "ignore case" as small badges, and web fetches, searches and skills get a meaningful title.
+- **Reopened chats keep tool output and failures.** A chat opened from the history shows what each command printed and marks failed tools with a cross.
+
+### Fixed
+- **An approved edit no longer stays on "Approved" with a spinning wheel after it was written.** With "Review all edits at end of turn" on, the card of an edit could miss its result when Visual Studio was busy and keep spinning after the turn had finished. It now turns into "Applied" (or "Failed") reliably, and a finished turn never leaves a spinner behind on an approval card.
+
 ## [1.4.0] – 2026-11-18
 
 ### Added

@@ -9,6 +9,13 @@
       <Group guid="guidCodeAstrogatorCmdSet" id="EditorCtxGroup" priority="0x0600">
         <Parent guid="guidSHLMainMenu" id="IDM_VS_CTXT_CODEWIN" />
       </Group>
+
+      <!-- Own group at the end of the Standard toolbar, which every user has visible. (An own
+           <Menu type="Toolbar"> was tried first: VS registers it hidden, it only shows after
+           View → Toolbars → Code Astrogator — nobody would find the button.) -->
+      <Group guid="guidCodeAstrogatorCmdSet" id="StandardToolbarGroup" priority="0xF000">
+        <Parent guid="guidSHLMainMenu" id="IDM_VS_TOOL_STANDARD" />
+      </Group>
     </Groups>
 
     <Buttons>
@@ -48,6 +55,19 @@
     </Buttons>
   </Commands>
 
+  <CommandPlacements>
+    <!-- the same "open the chat window" command, a second time in the Standard toolbar -->
+    <CommandPlacement guid="guidCodeAstrogatorCmdSet" id="cmdidShowChatWindow" priority="0x0100">
+      <Parent guid="guidCodeAstrogatorCmdSet" id="StandardToolbarGroup" />
+    </CommandPlacement>
+  </CommandPlacements>
+
+  <KeyBindings>
+    <!-- Alt+C ("C" = Code/Claude): open/focus the chat. Not bound in any scope of VS 2026 and no main-menu
+         mnemonic (German menu bar uses D B A I P E G L S T W F H) — checked 2026-12-16, see NOTES. -->
+    <KeyBinding guid="guidCodeAstrogatorCmdSet" id="cmdidShowChatWindow" editor="guidVSStd97" key1="C" mod1="Alt" />
+  </KeyBindings>
+
   <Symbols>
     <GuidSymbol name="guidCodeAstrogatorPackage" value="{35791cdf-0a50-4728-8e97-8e29c521696b}" />
     <GuidSymbol name="guidCodeAstrogatorCmdSet" value="{8b8ce5a8-7f6a-4b21-9f0e-2d3c1a9e44d1}">
@@ -55,6 +75,7 @@
       <IDSymbol name="cmdidAddFileToPrompt" value="0x0101" />
       <IDSymbol name="cmdidAddSelectionToPrompt" value="0x0102" />
       <IDSymbol name="EditorCtxGroup" value="0x1020" />
+      <IDSymbol name="StandardToolbarGroup" value="0x1032" />
     </GuidSymbol>
 
     <!-- Image moniker for the menu command + tool-window icon (see Resources\CodeAstrogator.imagemanifest) -->

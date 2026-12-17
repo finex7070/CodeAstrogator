@@ -63,7 +63,8 @@ PR anlegen; nur auf ausdrücklichen Wunsch.
 (Kontrakt host-seitig, UI-Thread-Marshaling, alles was die Chat-Tabs teilen) + **`Bridge/ChatSession.cs`**
 (ein Chat-Tab, bis zu 3; Nachrichten tragen `tab` — s. NOTES „Chat tabs") → `Core/` (UI-frei + getestet: NdjsonParser,
 ClaudeSessionService, ClaudeCliProcessHost, **ModelCatalog + ClaudeModelCatalog** (Modell-Liste),
-**McpPermissionBridge** (`IPermissionBridge`, in-process MCP-Server), UsageClient, FileLister,
+**McpPermissionBridge** (`IPermissionBridge`, in-process MCP-Server; bietet dem Modell außerdem
+`show_path`/`show_image` an — **DisplayTools**, s. NOTES „Claude shows a path or an image"), UsageClient, FileLister,
 RemoteControlHost, CliSessionReader) — daneben `Services/`
 (Theme, Session-Persistenz, **`AstrogatorSettingsStore`** = WritableSettingsStore-Wrapper),
 `Options/` (`AstrogatorOptions`-Snapshot), `ToolWindows/` (WebView2-Pane +

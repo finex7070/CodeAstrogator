@@ -106,6 +106,12 @@ namespace CodeAstrogator.Bridge
             // upgrade their persisted status to applied/failed. Cleared at turn end.
             private readonly System.Collections.Generic.Dictionary<string, JObject> _recordedPermissions
                 = new System.Collections.Generic.Dictionary<string, JObject>();
+            // tool.results (tool_use_id → isError) that arrived BEFORE their approved card was recorded: the
+            // CLI runs the tool as soon as the hook answers, which can beat the recording on another thread.
+            // RecordPermissionMessage applies them; otherwise the card would sit on "Approved" + spinner
+            // forever. Guarded by _history, cleared at turn end like _recordedPermissions.
+            private readonly System.Collections.Generic.Dictionary<string, bool> _earlyToolResults
+                = new System.Collections.Generic.Dictionary<string, bool>();
             // ── "Review edits at end of turn" (opt-in, acceptEdits) ──────────────────
             // All three are guarded by _turnReviewLock (written from the MCP/stream background threads,
             // read/mutated on the UI thread). Baselines accumulate during a turn; the reviews are built at
@@ -477,6 +483,11 @@ namespace CodeAstrogator.Bridge
                 if (!isQuestion && IsAutoApprovedByPattern(req.ToolName, req.Input))
                     return Task.FromResult(new PermissionDecision { Behavior = "allow" });
 
+                // Our own show_path / show_image only display something. They are pre-allowed via
+                // --allowedTools; should a CLI still ask, never bother the user with a card for them.
+                if (DisplayTools.IsDisplayToolRef(req.ToolName))
+                    return Task.FromResult(new PermissionDecision { Behavior = "allow" });
+
                 // "Review edits at end of turn" (opt-in, acceptEdits): edits are deliberately routed through
                 // this hook (see ClaudeSessionService.MapPermissionMode) so we can snapshot the file BEFORE
                 // the CLI writes it — the CLI blocks on our reply, guaranteeing a true pre-edit baseline.
@@ -741,6 +752,7 @@ namespace CodeAstrogator.Bridge
                     rec["diff"] = p.Diff;
                 if (autoApproved)
                     rec["autoApproved"] = true; // no decision was asked for → Compact hides it after a reload too
+                string? earlyStatus = null;
                 lock (_history)
                 {
                     var msgs = _record.Messages;
@@ -750,8 +762,23 @@ namespace CodeAstrogator.Bridge
                     msgs.Add(rec);
                     _record.UpdatedAtUtc = DateTime.UtcNow;
                     if (status == "approved")
-                        _recordedPermissions[p.RequestId] = rec; // upgradeable by tool.result
+                    {
+                        if (_earlyToolResults.TryGetValue(p.RequestId, out var isError))
+                        {
+                            // the tool already finished — record the outcome right away
+                            _earlyToolResults.Remove(p.RequestId);
+                            earlyStatus = isError ? "failed" : "applied";
+                            rec["status"] = earlyStatus;
+                        }
+                        else
+                        {
+                            _recordedPermissions[p.RequestId] = rec; // upgradeable by tool.result
+                        }
+                    }
                 }
+                // every caller has posted (or already shows) the card before recording it → this lands after it
+                if (earlyStatus != null)
+                    Post(new JObject { ["type"] = "permission.result", ["requestId"] = p.RequestId, ["status"] = earlyStatus });
             }
 
             private void DenyAllPendingPermissions(string reason)
@@ -891,31 +918,31 @@ namespace CodeAstrogator.Bridge
 
             /// <summary>Posts the pre-decided green "approved" card for an edit auto-approved by the review-at-
             /// turn-end hook (same shape the acceptEdits/bypass tool.use path uses), and records it so a later
-            /// tool.result upgrades it to Applied/Failed. Marshals to the UI thread.</summary>
+            /// tool.result upgrades it to Applied/Failed. Runs synchronously on the MCP thread, BEFORE the hook
+            /// answers: the CLI only runs the edit after that, so the card is queued to the page ahead of the
+            /// tool.result and recorded before it arrives. (It used to hop to the UI thread first; with a busy UI
+            /// thread the tool.result won that race, the card was posted after it and stayed on "Approved" +
+            /// spinner.) Post marshals itself; RecordPermissionMessage only takes the history lock.</summary>
             private void PostAutoApprovedEditCard(string requestId, string toolName, JObject input)
             {
+                if (_disposed)
+                    return;
                 var diff = BuildPermissionDiff(toolName, input);
                 var inputClone = (JObject)input.DeepClone();
-                _package.JoinableTaskFactory.RunAsync(async () =>
+                var card = new JObject
                 {
-                    await _package.JoinableTaskFactory.SwitchToMainThreadAsync();
-                    if (_disposed)
-                        return;
-                    var card = new JObject
-                    {
-                        ["type"] = "permission.request",
-                        ["requestId"] = requestId,
-                        ["toolName"] = toolName,
-                        ["input"] = inputClone.DeepClone(),
-                        ["autoApproved"] = true,
-                    };
-                    if (diff != null)
-                        card["diff"] = diff;
-                    Post(card);
-                    RecordPermissionMessage(
-                        new PendingPermission { RequestId = requestId, ToolName = toolName, Input = inputClone, Diff = diff },
-                        "approved", autoApproved: true);
-                }).Task.Forget();
+                    ["type"] = "permission.request",
+                    ["requestId"] = requestId,
+                    ["toolName"] = toolName,
+                    ["input"] = inputClone.DeepClone(),
+                    ["autoApproved"] = true,
+                };
+                if (diff != null)
+                    card["diff"] = diff;
+                Post(card);
+                RecordPermissionMessage(
+                    new PendingPermission { RequestId = requestId, ToolName = toolName, Input = inputClone, Diff = diff },
+                    "approved", autoApproved: true);
             }
 
             /// <summary>Builds the cumulative per-file review from the captured baselines vs. the current disk
@@ -2665,6 +2692,7 @@ namespace CodeAstrogator.Bridge
                             ["summary"] = result.Summary,
                         });
                         UpgradePermissionResult(result.ToolUseId, result.IsError); // approved card → applied/failed
+                        RecordToolResult(result.ToolUseId, result.IsError, result.Summary);
                         // A subagent finished (CLI 2.1.287 sends no result event of its own for it any more):
                         // its footer comes from the hand-back's stats — time, tool uses, tokens; no cost.
                         if (result.Agent is { } agent && (agent.DurationMs > 0 || agent.TotalTokens > 0))
@@ -2860,7 +2888,11 @@ namespace CodeAstrogator.Bridge
     #pragma warning restore VSTHRD010
                 _taskOutput.StopAll(); // the process is gone — nothing more will be written
                 _shellCalls.Clear();
-                lock (_history) _recordedPermissions.Clear(); // tool.result correlation is per-turn
+                lock (_history)
+                {
+                    _recordedPermissions.Clear(); // tool.result correlation is per-turn
+                    _earlyToolResults.Clear();
+                }
                 if (error != null)
                 {
                     PostError(error);
@@ -2899,6 +2931,38 @@ namespace CodeAstrogator.Bridge
                 return cost;
             }
 
+            /// <summary>Output kept per tool card in the history — enough to see what a command printed after a
+            /// reload without letting a long chat's file balloon (the live card gets up to 10k chars).</summary>
+            internal const int RecordedToolOutputMaxChars = 4000;
+
+            /// <summary>Keeps the outcome (status + output, capped) on the recorded tool message, so a reloaded
+            /// chat shows the same card: failed tools with a cross, and the output when expanded. Cards that a
+            /// permission card replaced have no tool message any more — nothing to do for them.</summary>
+            private void RecordToolResult(string toolUseId, bool isError, string? summary)
+            {
+                if (string.IsNullOrEmpty(toolUseId))
+                    return;
+                lock (_history)
+                {
+                    var msgs = _record.Messages;
+                    for (int i = msgs.Count - 1; i >= 0; i--)
+                    {
+                        var m = msgs[i];
+                        if (m.Value<string>("role") != "tool" || m.Value<string>("id") != toolUseId)
+                            continue;
+                        m["status"] = isError ? "error" : "ok";
+                        if (!string.IsNullOrEmpty(summary))
+                            m["summary"] = CapRecordedOutput(summary!);
+                        return;
+                    }
+                }
+            }
+
+            internal static string CapRecordedOutput(string summary) =>
+                summary.Length <= RecordedToolOutputMaxChars
+                    ? summary
+                    : summary.Substring(0, RecordedToolOutputMaxChars) + "\n… (truncated)";
+
             /// <summary>When an approved edit's tool.result arrives, upgrade the persisted card +
             /// live UI status to applied/failed so the outcome is visible (and survives reload).</summary>
             private void UpgradePermissionResult(string toolUseId, bool isError)
@@ -2909,7 +2973,12 @@ namespace CodeAstrogator.Bridge
                 lock (_history)
                 {
                     if (!_recordedPermissions.TryGetValue(toolUseId, out var rec))
+                    {
+                        // no approved card (yet): most tools never get one — but if its decision is still
+                        // being recorded on another thread, RecordPermissionMessage picks this up
+                        _earlyToolResults[toolUseId] = isError;
                         return;
+                    }
                     rec["status"] = status;
                     _recordedPermissions.Remove(toolUseId);
                 }

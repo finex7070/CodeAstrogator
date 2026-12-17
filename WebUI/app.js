@@ -860,6 +860,8 @@
       case "thinking.delta": return thinkingDelta(m.id, m.text, m.estimatedTokens);
       case "thinking.end": return thinkingEnd(m.id);
       case "attach.added": return attachAdded(m.attachments || []);
+      case "composer.focus": return focusComposer();
+      case "autocompact.state": return applyAutoCompactState(m);
       case "attachment.preview": return onAttachmentPreview(m);
       case "files.list": return onFilesList(m.files || []);
       case "slash.commands": return onSlashCommands(m.commands || []);
@@ -1813,7 +1815,8 @@
     return CTX_COLORS[cat.name] || "var(--ctx-other)";
   }
 
-  function openContextPopover() {
+  /** noFetch: a re-render because autocompact.state arrived — don't ask the host again. */
+  function openContextPopover(noFetch) {
     const pop = el("div", "popover ctx-pop");
     pop.setAttribute("role", "dialog");
     pop.setAttribute("aria-label", "Context usage");
@@ -1898,6 +1901,11 @@
       pop.appendChild(d);
     });
 
+    if (u.model) {
+      pop.appendChild(autoCompactRow(u.model));
+      if (!noFetch) post("autocompact.get", { model: u.model }); // the settings may have changed outside VS
+    }
+
     const foot = [];
     if (u.model) foot.push(u.model);
     if (u.autoCompactEnabled && u.autoCompactThreshold > 0) foot.push("autocompact at " + formatTokensShort(u.autoCompactThreshold));
@@ -1905,6 +1913,63 @@
     pop.appendChild(ctxFooter(foot.join(" · "), pct));
 
     openPopover(statusContext, pop, { side: "top", align: "end", grow: true });
+  }
+
+  // ───────── Autocompact window (autoCompactWindow in ~/.claude/settings.json) ─────────
+  // The host reads/writes the CLI's settings (Core/AutoCompactSettings); the answer is autocompact.state.
+  let autoCompactCfg = null;
+  const AUTOCOMPACT_STEPS = [100000, 150000, 200000, 250000, 300000, 400000, 500000, 600000, 700000, 800000, 900000, 1000000];
+
+  function canonicalModel(model) { return String(model || "").replace(/\[.*$/, "").replace(/-\d{8}$/, ""); }
+
+  function applyAutoCompactState(m) {
+    autoCompactCfg = m;
+    if (openOverlay && openOverlay.el.classList.contains("ctx-pop")) openContextPopover(true);
+  }
+
+  function autoCompactRow(model) {
+    const wrap = el("div", "ctx-ac");
+    const row = el("div", "ctx-ac-row");
+    const label = el("span", "ctx-name", "Autocompact window");
+    label.title = "How much of the context window Claude Code fills before it compacts the conversation "
+      + "(autoCompactWindow). Auto uses the window tuned for the model.";
+    row.appendChild(label);
+    const sel = document.createElement("select");
+    sel.className = "ctx-ac-select";
+    row.appendChild(sel);
+    wrap.appendChild(row);
+
+    const cfg = autoCompactCfg && autoCompactCfg.model === canonicalModel(model) ? autoCompactCfg : null;
+    if (!cfg) {
+      sel.appendChild(new Option("…", ""));
+      sel.disabled = true;
+      return wrap;
+    }
+    const cur = cfg.userWindow > 0 ? Number(cfg.userWindow) : null;
+    sel.appendChild(new Option("Auto (model default)", "auto"));
+    const steps = AUTOCOMPACT_STEPS.slice();
+    if (cur && steps.indexOf(cur) < 0) { steps.push(cur); steps.sort((a, b) => a - b); }
+    steps.forEach((v) => sel.appendChild(new Option(formatTokensShort(v), String(v))));
+    sel.value = cur ? String(cur) : "auto";
+    sel.disabled = !!cfg.envSet;
+    sel.addEventListener("change", () => {
+      sel.disabled = true; // until the host confirms with autocompact.state
+      post("autocompact.set", { model: model, value: sel.value });
+    });
+
+    const note = (text, cls) => wrap.appendChild(el("div", "ctx-ac-note" + (cls ? " " + cls : ""), text));
+    const fmt = (w) => (w > 0 ? formatTokensShort(w) : "auto");
+    if (cfg.error) note(cfg.error, "err");
+    if (cfg.envSet) {
+      note("CLAUDE_CODE_AUTO_COMPACT_WINDOW=" + (cfg.envValue || "") + " is set and takes precedence. Unset it to change this here.", "warn");
+    } else if (cfg.overrideScope) {
+      note("Overridden by this solution's " + (cfg.overrideScope === "local" ? ".claude/settings.local.json" : ".claude/settings.json")
+        + " (" + fmt(cfg.overrideWindow) + ").", "warn");
+    } else {
+      note("Saved in ~/.claude/settings.json" + (cfg.perModel ? " for " + cfg.model : "")
+        + " · applies from the next turn · capped at the model's context size");
+    }
+    return wrap;
   }
 
   // Footer of the breakdown: the note plus "Compact" (runs /compact like the slash menu — without the
@@ -2558,6 +2623,7 @@
     const reg = attPreviewReg[m.token];
     if (!reg) return;
     delete attPreviewReg[m.token];
+    if (reg.onResult) return reg.onResult(m); // a show_image card (not an attachment chip)
     const item = reg.item, previewEl = reg.previewEl;
     previewEl.innerHTML = "";
     if (!m.ok) {
@@ -2740,6 +2806,11 @@
   function toolUse(m) {
     if (m.name === "TodoWrite") return todoCard(m);
     if (m.name === "ExitPlanMode" || m.name === "exit_plan_mode") return planCard(m);
+    if (isShowTool(m.name)) {
+      if (m.id != null && T.inner.querySelector('.show-card[data-tool-id="' + cssEscape(m.id) + '"]')) return;
+      appendNode(showCard(m.id, m.name, m.input, null));
+      return;
+    }
     // Mirror Task* calls into the tasks banner (still rendered as a normal tool card below).
     trackTaskTool(m.name, m.id, m.input);
     // AskUserQuestion: render a normal tool card here; when the permission hook fires
@@ -2762,6 +2833,7 @@
     const isAgent = m.name === "Task" || m.name === "Agent"; // decision #14
     const card = el("div", "tool-card" + collapsedInit() + (isAgent ? " agent-card" : ""));
     card.dataset.toolId = m.id;
+    card.dataset.toolName = m.name || "";
     const head = el("div", "tool-head");
     head.appendChild(toolIcon(m.name));
     head.appendChild(el("span", "tool-name", isAgent ? "Agent" : m.name || "Tool"));
@@ -2769,10 +2841,13 @@
     const headLabel = isAgent && m.input && m.input.description
       ? m.input.description
       : toolHeadLabel(m.name, m.input); // file/lines for Read, command for Bash, …
-    head.appendChild(el("span", "tool-summary", headLabel || (mcp ? "" : "running…")));
+    const summaryEl = el("span", "tool-summary", headLabel || (mcp ? "" : "running…"));
+    if (headLabel) summaryEl.title = toolHeadTitle(m.name, m.input, headLabel);
+    head.appendChild(summaryEl);
     if (headLabel || mcp) card.dataset.headLabel = "1"; // keep it; don't let tool.result overwrite
     const openBtn = openFileButton(cardFilePath(m.name, m.input, m.diff));
     if (openBtn) head.appendChild(openBtn);
+    appendToolHeadMeta(head, m.name, m.input); // timeout / background / Grep filters
     const status = el("span", "tool-status");
     status.appendChild(el("span", "spinner"));
     head.appendChild(status);
@@ -2834,6 +2909,127 @@
     body.appendChild(renderMarkdown((m.input && m.input.plan) || ""));
     card.appendChild(body);
     appendNode(card);
+  }
+
+  // ───────── show_path / show_image (the model shows the user a path or an image) ─────────
+  // Our own MCP tools (server "vsbridge", see Core/DisplayTools). The card is built from the tool_use
+  // input; the tool result only says whether the path exists. It is not a tool card: it stays visible
+  // in every verbosity (Compact hides finished tool cards) and is never collapsed.
+  const SHOW_PATH_TOOL = "mcp__vsbridge__show_path";
+  const SHOW_IMAGE_TOOL = "mcp__vsbridge__show_image";
+  function isShowTool(name) { return name === SHOW_PATH_TOOL || name === SHOW_IMAGE_TOOL; }
+
+  function pathParts(path) {
+    const p = String(path || "").replace(/[\\/]+$/, "");
+    const i = Math.max(p.lastIndexOf("\\"), p.lastIndexOf("/"));
+    return { name: i >= 0 ? p.slice(i + 1) : p, dir: i >= 0 ? p.slice(0, i) : "" };
+  }
+
+  /** Builds the card. status: null while running (live), "ok"/"error"/"running" from the history. */
+  function showCard(id, toolName, input, status, summary) {
+    const isImage = toolName === SHOW_IMAGE_TOOL;
+    const path = String((input && input.path) || "").trim();
+    const caption = String((input && input.caption) || "").trim();
+    const parts = pathParts(path);
+    const card = el("div", "show-card" + (isImage ? " show-image" : " show-path"));
+    if (id != null) card.dataset.toolId = id;
+    card.dataset.path = path;
+    card.showTab = T;
+
+    const head = el("div", "show-head");
+    const icon = el("span", "show-icon");
+    // a folder can't be told apart before the result; no extension is the best first guess
+    icon.appendChild(isImage ? iconImage() : (/\.[^.\\/]+$/.test(parts.name) ? iconFile() : iconFolder()));
+    head.appendChild(icon);
+    const nameEl = el("span", "show-name", parts.name || path);
+    nameEl.title = path;
+    head.appendChild(nameEl);
+    // the CSS cuts a long folder from the left (direction: rtl); the LRM keeps the path's own order
+    const dirEl = el("span", "show-dir", parts.dir ? "‎" + parts.dir + "‎" : "");
+    dirEl.title = path;
+    head.appendChild(dirEl);
+    const actions = el("span", "show-actions");
+    const open = el("button", "show-btn show-open", "Open");
+    open.type = "button";
+    open.addEventListener("click", () => post("path.open", { path: path }));
+    const reveal = el("button", "show-btn show-reveal", "Show in Explorer");
+    reveal.type = "button";
+    reveal.title = "Select it in Windows Explorer";
+    reveal.addEventListener("click", () => post("path.open", { path: path, reveal: true }));
+    actions.appendChild(open);
+    actions.appendChild(reveal);
+    head.appendChild(actions);
+    card.appendChild(head);
+
+    if (isImage) card.appendChild(el("div", "show-img-wrap"));
+    if (caption) card.appendChild(el("div", "show-caption", caption));
+    if (!isImage) setShowPathKind(card, /\.[^.\\/]+$/.test(parts.name) ? "file" : "folder");
+
+    if (status === "ok" || status === "error") applyShowResult(card, status, summary);
+    else if (status != null && isImage) loadShowImage(card); // an older record without a result: just try
+    return card;
+  }
+
+  function setShowPathKind(card, kind) {
+    const open = card.querySelector(".show-open");
+    const reveal = card.querySelector(".show-reveal");
+    if (open) open.title = kind === "folder" ? "Open the folder in Windows Explorer" : "Open with its default program";
+    // "Show in Explorer" next to "Open" adds nothing for a folder (Open already is Explorer)
+    if (reveal) reveal.hidden = kind === "folder";
+    if (!card.classList.contains("show-image")) {
+      const icon = card.querySelector(".show-icon");
+      if (icon) { icon.innerHTML = ""; icon.appendChild(kind === "folder" ? iconFolder() : iconFile()); }
+    }
+  }
+
+  /** tool.result (live) or the recorded outcome (history). */
+  function applyShowResult(card, status, summary) {
+    card.classList.remove("show-ok", "show-err");
+    if (status !== "ok") {
+      card.classList.add("show-err");
+      card.querySelectorAll(".show-btn").forEach((b) => { b.disabled = true; });
+      const wrap = card.querySelector(".show-img-wrap");
+      if (wrap) wrap.remove();
+      let err = card.querySelector(".show-error");
+      if (!err) { err = el("div", "show-error"); card.appendChild(err); }
+      err.textContent = String(summary || "Could not show this path.").split("\n")[0];
+      return;
+    }
+    card.classList.add("show-ok");
+    // DisplayTools answers "…as a folder card…" / "…as a file card…" — the only place that knows for sure
+    if (card.classList.contains("show-path") && summary)
+      setShowPathKind(card, /as a folder card/.test(summary) ? "folder" : "file");
+    if (card.classList.contains("show-image")) loadShowImage(card);
+  }
+
+  // The image comes as a data: URI over the attachment-preview channel (same size limit, 16 MB).
+  function loadShowImage(card) {
+    const wrap = card.querySelector(".show-img-wrap");
+    if (!wrap || wrap.dataset.loading) return;
+    wrap.dataset.loading = "1";
+    wrap.appendChild(el("div", "show-img-loading", "Loading image…"));
+    const token = "show-" + (++attPreviewSeq);
+    attPreviewReg[token] = { onResult: (m) => showImageLoaded(card, wrap, m) };
+    post("attachment.preview", { path: card.dataset.path, token: token });
+  }
+
+  function showImageLoaded(card, wrap, m) {
+    wrap.innerHTML = "";
+    if (!m.ok || m.kind !== "image") {
+      wrap.appendChild(el("div", "show-img-missing",
+        m.reason === "toolarge" ? "The image is too large to show (over 16 MB)." : "The image is no longer available."));
+      return;
+    }
+    const tab = card.showTab || T;
+    const wasAtBottom = inTab(tab, () => isNearBottom()); // the image grows the transcript once decoded
+    const img = el("img", "show-img");
+    img.alt = (card.querySelector(".show-caption") || {}).textContent || "";
+    img.title = "Click to enlarge";
+    const name = (card.querySelector(".show-name") || {}).textContent || "";
+    img.addEventListener("click", () => openImageLightbox(m.dataUri, name));
+    img.onload = () => { if (wasAtBottom) inTab(tab, () => scrollToBottom()); };
+    img.src = m.dataUri;
+    wrap.appendChild(img);
   }
 
   // ───────── Live console (tool.output) ─────────
@@ -2937,6 +3133,9 @@
       if (isToolCardFinished(card) || !card.querySelector(".tool-status .spinner")) return;
       markToolCardStopped(card);
     });
+    // likewise an approved permission card whose permission.result never came: the action can't still
+    // be running once the turn is over — drop its spinner, keep the "Approved" badge
+    T.inner.querySelectorAll(".perm-card .perm-spinner").forEach((sp) => sp.remove());
   }
 
   // Sticks to the bottom while the user is at the bottom; leaves a scrolled-up view alone.
@@ -2963,6 +3162,8 @@
   function toolResult(m) {
     reconcileTaskId(m.id, m.summary); // assign a TaskCreate its real "#N" id (no-op for other tools)
     agentEnd(m.id); // if this result is for a running Task agent, drop it from the live list
+    const showEl = m.id != null && T.inner.querySelector('.show-card[data-tool-id="' + cssEscape(m.id) + '"]');
+    if (showEl) return applyShowResult(showEl, m.status, m.summary);
     const card = T.inner.querySelector('.tool-card[data-tool-id="' + cssEscape(m.id) + '"]');
     if (!card || card.classList.contains("tool-stopped")) return;
     const stopBtn = card.querySelector(".tool-stop-btn");
@@ -2996,22 +3197,33 @@
         summary.textContent = summaryText;
         summary.title = summaryText;
       }
-      if (m.summary.length > 200) {
-        const bodyWrap = card.querySelector(".tool-body");
-        const out = el("pre", "tool-output");
-        out.textContent = m.summary;
-        bodyWrap.appendChild(out);
-        if (m.summary.length > 1200) {
-          out.classList.add("clamped");
-          const btn = el("button", "show-more", "Show more");
-          btn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            const clamped = out.classList.toggle("clamped");
-            btn.textContent = clamped ? "Show more" : "Show less";
-          });
-          bodyWrap.appendChild(btn);
-        }
-      }
+      appendToolOutput(card, card.dataset.toolName || "", m.summary, m.status !== "ok");
+    }
+  }
+
+  /** The tool's output below its input in the card body (live result + history). Long output is
+      clamped behind "Show more" (decision #17). */
+  function appendToolOutput(card, name, summary, isError) {
+    const text = String(summary || "");
+    if (!text.trim()) return;
+    const bodyWrap = card.querySelector(".tool-body");
+    if (!bodyWrap || bodyWrap.querySelector(".tool-output")) return;
+    // Edit/Write show their diff; the success line ("The file … has been updated") adds nothing
+    if (!isError && bodyWrap.classList.contains("has-diff")) return;
+    // a one-line result the head already shows (no input-derived label) needs no copy below
+    if (!card.dataset.headLabel && text.indexOf("\n") < 0 && text.length <= 160) return;
+    const out = el("pre", "tool-output" + (isError ? " is-error" : ""));
+    out.textContent = text;
+    bodyWrap.appendChild(out);
+    if (text.length > 1200) {
+      out.classList.add("clamped");
+      const btn = el("button", "show-more", "Show more");
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const clamped = out.classList.toggle("clamped");
+        btn.textContent = clamped ? "Show more" : "Show less";
+      });
+      bodyWrap.appendChild(btn);
     }
   }
 
@@ -3058,14 +3270,72 @@
         return baseName(input.file_path || input.notebook_path || input.path);
       case "Grep": {
         const pat = input.pattern ? '"' + String(input.pattern).slice(0, 60) + '"' : "";
-        const where = input.path ? " in " + baseName(input.path) : (input.glob ? " " + input.glob : "");
-        return (pat + where).trim();
+        const where = input.path ? " in " + baseName(input.path) : "";
+        return (pat + where).trim(); // glob / type / -i go into badges (toolHeadMeta)
       }
-      case "Glob":
-        return input.pattern ? String(input.pattern).slice(0, 100) : "";
+      case "Glob": {
+        const pat = input.pattern ? String(input.pattern).slice(0, 100) : "";
+        return pat && input.path ? pat + " in " + baseName(input.path) : pat;
+      }
+      case "LS":
+        return baseName(input.path);
+      case "WebFetch":
+        return input.url ? String(input.url).replace(/^https?:\/\//, "").slice(0, 120) : "";
+      case "WebSearch":
+      case "ToolSearch":
+        return input.query ? String(input.query).slice(0, 120) : "";
+      case "Skill":
+        return input.skill ? String(input.skill) + (input.args ? " " + String(input.args).slice(0, 80) : "") : "";
       default:
-        return commandPreview(input); // Bash/PowerShell and anything else with a command
+        // Bash/PowerShell: the description the model wrote ("Show the branch and the changed files") reads
+        // better than the raw command — the command itself is in the tooltip and the expanded body
+        if (isShellTool(name) && input.description) return String(input.description).replace(/\s+/g, " ").trim();
+        return commandPreview(input); // anything else with a command
     }
+  }
+
+  function isShellTool(name) { return name === "Bash" || name === "PowerShell"; }
+
+  /** Small badges right of the head, before the status: a command's timeout / background run, Grep's
+      filters. [{ text, title }] — empty for most tools. */
+  function toolHeadMeta(name, input) {
+    const out = [];
+    if (!input) return out;
+    if (isShellTool(name)) {
+      if (input.run_in_background) out.push({ text: "background", title: "Runs in the background" });
+      const t = Number(input.timeout);
+      if (t > 0) out.push({ text: "⏱ " + formatTimeout(t), title: "Timeout: " + formatTimeout(t) });
+    } else if (name === "Grep") {
+      if (input.glob) out.push({ text: String(input.glob), title: "Files matching " + input.glob });
+      if (input.type) out.push({ text: "type " + input.type, title: "File type " + input.type });
+      if (input["-i"]) out.push({ text: "-i", title: "Case insensitive" });
+      if (input.multiline) out.push({ text: "multiline", title: "Patterns may span lines" });
+    }
+    return out;
+  }
+
+  // 600000 → "10m", 90000 → "1m 30s", 45000 → "45s"
+  function formatTimeout(ms) {
+    const s = Math.round(ms / 1000);
+    if (s < 60) return s + "s";
+    const m = Math.floor(s / 60), r = s % 60;
+    if (m < 60) return r ? m + "m " + r + "s" : m + "m";
+    const h = Math.floor(m / 60), rm = m % 60;
+    return rm ? h + "h " + rm + "m" : h + "h";
+  }
+
+  function appendToolHeadMeta(head, name, input) {
+    toolHeadMeta(name, input).forEach((b) => {
+      const chip = el("span", "tool-meta", b.text);
+      chip.title = b.title || b.text;
+      head.appendChild(chip);
+    });
+  }
+
+  /** Tooltip of the head summary: the full command for shells (the head shows the description). */
+  function toolHeadTitle(name, input, label) {
+    if (input && isShellTool(name) && input.command) return String(input.command);
+    return label || "";
   }
 
   // The concrete file/folder a card refers to (or a diff card's path), or "" when the tool
@@ -3157,11 +3427,7 @@
       planBody.appendChild(renderMarkdown(m.input.plan));
       body.appendChild(planBody);
     } else {
-      const j = el("div", "perm-json");
-      const pre = el("pre");
-      pre.textContent = prettyJson(m.input);
-      j.appendChild(pre);
-      body.appendChild(j);
+      body.appendChild(permInputBody(m.toolName, m.input));
     }
     card.appendChild(body);
 
@@ -3711,11 +3977,74 @@
     if (diff) {
       bodyWrap.classList.add("has-diff"); // drop the body padding so the diff spans full width
       bodyWrap.appendChild(diff);
-    } else {
-      const pre = el("pre");
-      pre.textContent = prettyJson(input);
-      bodyWrap.appendChild(pre);
+      return;
     }
+    // Bash/PowerShell: the whole command as code (the head shows the description, the badges the timeout)
+    if (isShellTool(name) && input && input.command) {
+      const pre = el("pre", "tool-cmd");
+      pre.appendChild(el("span", "tool-cmd-prompt", name === "PowerShell" ? "PS> " : "$ "));
+      pre.appendChild(document.createTextNode(String(input.command)));
+      bodyWrap.appendChild(pre);
+      return;
+    }
+    // flat inputs (Grep, Glob, Read, WebFetch, Agent, most MCP tools …) as a readable list instead of JSON
+    const params = toolParamList(input);
+    if (params) {
+      bodyWrap.appendChild(params);
+      return;
+    }
+    const pre = el("pre");
+    pre.textContent = prettyJson(input);
+    bodyWrap.appendChild(pre);
+  }
+
+  /** Body of a permission card without a diff: for a command what it is for, the full command and its
+      timeout — the decision needs exactly that; other flat inputs as rows; JSON as the last resort. */
+  function permInputBody(toolName, input) {
+    const j = el("div", "perm-json");
+    if (isShellTool(toolName) && input && input.command) {
+      if (input.description) j.appendChild(el("div", "perm-cmd-desc", String(input.description)));
+      const pre = el("pre", "tool-cmd");
+      pre.appendChild(el("span", "tool-cmd-prompt", toolName === "PowerShell" ? "PS> " : "$ "));
+      pre.appendChild(document.createTextNode(String(input.command)));
+      j.appendChild(pre);
+      const meta = toolHeadMeta(toolName, input).map((b) => b.title).join(" · ");
+      if (meta) j.appendChild(el("div", "perm-cmd-meta", meta));
+      return j;
+    }
+    const params = toolParamList(input);
+    if (params) { j.appendChild(params); return j; }
+    const pre = el("pre");
+    pre.textContent = prettyJson(input);
+    j.appendChild(pre);
+    return j;
+  }
+
+  // Friendlier names for the terse tool parameters (Grep's ripgrep flags above all).
+  const PARAM_LABELS = {
+    "-i": "ignore case", "-n": "line numbers", "-A": "lines after", "-B": "lines before", "-C": "context lines",
+    output_mode: "output", head_limit: "max results", file_path: "file", notebook_path: "notebook",
+    run_in_background: "background", subagent_type: "agent type",
+  };
+
+  /** Key/value rows for an input whose values are all plain (string/number/bool) — null otherwise, so
+      nested inputs keep the JSON view. Multi-line values (an Agent prompt) wrap as they are. */
+  function toolParamList(input) {
+    if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+    const keys = Object.keys(input).filter((k) => input[k] != null && input[k] !== "");
+    if (!keys.length || keys.length > 14) return null;
+    if (keys.some((k) => typeof input[k] === "object")) return null;
+    const list = el("div", "tool-params");
+    keys.forEach((k) => {
+      const v = input[k];
+      const row = el("div", "tool-param");
+      const key = el("span", "tool-param-key", PARAM_LABELS[k] || k);
+      if (PARAM_LABELS[k]) key.title = k;
+      row.appendChild(key);
+      row.appendChild(el("span", "tool-param-val", typeof v === "boolean" ? (v ? "yes" : "no") : String(v)));
+      list.appendChild(row);
+    });
+    return list;
   }
 
   // -------------------------------------------------------------------------
@@ -4005,15 +4334,23 @@
         // NOTE: intentionally NOT calling trackTaskTool here — the tasks banner is a live-turn aid,
         // not part of a reopened (historic) chat. loadTranscript() resets the banner and we leave it
         // empty for history.
+        if (isShowTool(msg.toolName)) {
+          T.inner.appendChild(showCard(msg.id, msg.toolName, msg.input, msg.status || "running", msg.summary));
+          break;
+        }
         const card = el("div", "tool-card" + collapsedInit());
+        card.dataset.headLabel = "1"; // a historic head never shows the result line → output goes in the body
         const head = el("div", "tool-head");
         head.appendChild(toolIcon(msg.toolName));
         head.appendChild(el("span", "tool-name", msg.toolName || "Tool"));
-        head.appendChild(el("span", "tool-summary",
-          toolHeadLabel(msg.toolName, msg.input)
-            || (isMcpTool(msg.toolName) ? "" : (msg.status === "error" ? "error" : "ok"))));
+        const hLabel = toolHeadLabel(msg.toolName, msg.input);
+        const hSummary = el("span", "tool-summary",
+          hLabel || (isMcpTool(msg.toolName) ? "" : (msg.status === "error" ? "error" : "ok")));
+        if (hLabel) hSummary.title = toolHeadTitle(msg.toolName, msg.input, hLabel);
+        head.appendChild(hSummary);
         const tOpenBtn = openFileButton(cardFilePath(msg.toolName, msg.input, msg.diff));
         if (tOpenBtn) head.appendChild(tOpenBtn);
+        appendToolHeadMeta(head, msg.toolName, msg.input);
         const status = el("span", "tool-status");
         status.appendChild(msg.status === "error" ? iconCross() : iconCheck());
         head.appendChild(status);
@@ -4021,6 +4358,8 @@
         const bodyWrap = el("div", "tool-body");
         fillToolBody(bodyWrap, msg.toolName, msg.input);
         card.appendChild(head); card.appendChild(bodyWrap);
+        // the output is recorded since 1.4.5 (capped); older chats have none
+        if (msg.summary) appendToolOutput(card, msg.toolName, msg.summary, msg.status === "error");
         head.addEventListener("click", () => card.classList.toggle("collapsed"));
         T.inner.appendChild(card);
         break;
@@ -4042,10 +4381,7 @@
         if (msg.diff && (msg.diff.oldText != null || msg.diff.newText != null)) {
           body.appendChild(buildDiff(msg.diff.oldText || "", msg.diff.newText || "", msg.diff.startLine || 1));
         } else {
-          const j = el("div", "perm-json");
-          const pre = el("pre"); pre.textContent = prettyJson(msg.input);
-          j.appendChild(pre);
-          body.appendChild(j);
+          body.appendChild(permInputBody(msg.toolName, msg.input));
         }
         card.appendChild(body);
         head.addEventListener("click", () => card.classList.toggle("expanded"));
@@ -4805,6 +5141,15 @@
     input.value = cur + sep + text;
     autoGrow();
     updateSendEnabled();
+    input.focus();
+    input.selectionStart = input.selectionEnd = input.value.length;
+  }
+
+  // host→web composer.focus (toolbar button / Alt+C): caret into the active tab's prompt
+  // field, at the end of what is already typed. Leaves an open dialog/popover alone (it holds the focus).
+  function focusComposer() {
+    if (activeTab !== T || input.disabled) return;
+    if (document.querySelector(".modal-backdrop, .popover")) return;
     input.focus();
     input.selectionStart = input.selectionEnd = input.value.length;
   }
@@ -6991,6 +7336,9 @@
   function iconFolder() {
     return svg('<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>', { width: 14, height: 14, "stroke-width": 1.6 });
   }
+  function iconImage() {
+    return svg('<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/>', { width: 14, height: 14, "stroke-width": 1.6 });
+  }
 
   // A small "?" badge that shows an option's description as a hover tooltip, so a popover stays
   // compact instead of carrying a full description line under every option. Module scope — the
@@ -7607,6 +7955,17 @@
         case "editor.openFile":
           return sendIn("notify", { level: "error", autoClose: 10000,
             message: "File not found: " + (msg.path || "(unknown)") }, 60);
+        // context popover → autocompact window (real host: ~/.claude/settings.json)
+        case "autocompact.get":
+        case "autocompact.set": {
+          if (msg.type === "autocompact.set") mockAutoCompact = msg.value === "auto" ? null : Number(msg.value);
+          return sendIn("autocompact.state", { model: String(msg.model || "").replace(/\[.*$/, ""),
+            userWindow: mockAutoCompact, perModel: false, overrideScope: null, overrideWindow: null, envSet: false,
+            file: "~/.claude/settings.json" }, 80);
+        }
+        case "path.open": // show_path / show_image buttons (real host: default program / Explorer)
+          return sendIn("notify", { level: "info", autoClose: 4000,
+            message: (msg.reveal ? "Would show in Explorer: " : "Would open: ") + (msg.path || "(unknown)") }, 60);
         case "remote.start":
           if (state.status === "working" || state.status === "waiting-permission") {
             mockRemotePending = true;
@@ -7628,6 +7987,7 @@
     // ── remote control mock — a CLI background session: banner, link + QR after "connecting",
     //    then the "phone" works (busy) and goes idle again ──
     let mockRemote = false;
+    let mockAutoCompact = 600000;  // the mock's autoCompactWindow (null = auto)
     let mockRemotePending = false; // armed during a turn — starts at the turn's "ready" (see the status hook below)
     let mockMirror = null; // what the "remote transcript" holds (null = the page shows the local record)
     // a prompt from the panel during Remote Control: "typed into the session", then mirrored back incrementally
@@ -7880,7 +8240,11 @@
       // and an ANSI colour code, which the console must render like a terminal would.
       const psId = nid("ps");
       // (Mock data is deliberately generic — a fictional "SampleShop" web app, nothing from a real project.)
-      sched(() => { if (stopped) return; handle({ type: "tool.use", id: psId, name: "PowerShell", status: "running", input: { command: "dotnet publish .\\src\\SampleShop.Api -c Release -o .\\publish", description: "Publish the API for the staging server" } }); }, delay + 520);
+      sched(() => { if (stopped) return; handle({ type: "tool.use", id: psId, name: "PowerShell", status: "running", input: { command: "dotnet publish .\\src\\SampleShop.Api -c Release -o .\\publish", description: "Publish the API for the staging server", timeout: 600000 } }); }, delay + 520);
+      // Grep with filters (head badges) and a short result (now shown in the body as well)
+      const grepId = nid("g");
+      sched(() => { if (!stopped) handle({ type: "tool.use", id: grepId, name: "Grep", status: "running", input: { pattern: "OrderService", path: "C:\\Projects\\SampleShop\\src", glob: "*.cs", "-i": true, output_mode: "files_with_matches" } }); }, delay + 525);
+      sched(() => { if (!stopped) handle({ type: "tool.result", id: grepId, status: "ok", summary: "Found 2 files\nsrc\\Orders\\OrderService.cs\nsrc\\Api\\OrdersController.cs" }); }, delay + 545);
       sched(() => { if (!stopped) handle({ type: "tool.output", id: psId, text: "", start: true }); }, delay + 530); // host opens the console at task_started
       const psLines = ["Restoring packages …\n", "Building SampleShop.Api (Release) …\n", "\x1b[32mPublishing\x1b[0m\n"];
       for (let p = 0; p <= 100; p += 20) psLines.push("\r  [" + "#".repeat(p / 10) + " ".repeat(10 - p / 10) + "] " + p + "%" + (p === 100 ? "\n" : ""));
@@ -7990,6 +8354,21 @@
         });
       }, delay + 760);
       sched(() => { if (stopped) return; sendIn("permission.result", { requestId: autoId, status: "applied" }, 0); }, delay + 900);
+
+      // show_path / show_image: Claude points the user to a folder, a file and an image
+      const shows = [
+        { name: "mcp__vsbridge__show_path", input: { path: "C:\\Projects\\SampleShop\\publish", caption: "The published build." },
+          summary: "Shown to the user as a folder card with an Open button: C:\\Projects\\SampleShop\\publish" },
+        { name: "mcp__vsbridge__show_path", input: { path: "C:\\Projects\\SampleShop\\reports\\coverage.html" },
+          summary: "Shown to the user as a file card with an Open button: C:\\Projects\\SampleShop\\reports\\coverage.html" },
+        { name: "mcp__vsbridge__show_image", input: { path: "C:\\Projects\\SampleShop\\docs\\checkout-flow.png", caption: "Checkout flow after the change." },
+          summary: "Shown to the user, embedded in the chat: C:\\Projects\\SampleShop\\docs\\checkout-flow.png" },
+      ];
+      shows.forEach((s, i) => {
+        const sid = nid("show");
+        sched(() => { if (!stopped) handle({ type: "tool.use", id: sid, name: s.name, status: "running", input: s.input }); }, delay + 950 + i * 60);
+        sched(() => { if (!stopped) handle({ type: "tool.result", id: sid, status: "ok", summary: s.summary }); }, delay + 1000 + i * 60);
+      });
     }
 
     function continueTurn(aId, reqId, behavior) {
