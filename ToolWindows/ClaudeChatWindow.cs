@@ -36,6 +36,13 @@ namespace CodeAstrogator.ToolWindows
         internal System.Threading.Tasks.Task<Bridge.WebViewBridge> GetBridgeAsync() => _control.BridgeReady;
 #pragma warning restore VSTHRD003
 
+        /// <summary>Focuses the chat's prompt field. UI thread.</summary>
+        internal void FocusComposer()
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            _control.FocusComposer();
+        }
+
         protected override void Dispose(bool disposing)
         {
             ThreadHelper.ThrowIfNotOnUIThread(); // tool window teardown is on the UI thread

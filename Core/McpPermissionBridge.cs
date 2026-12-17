@@ -13,7 +13,8 @@ namespace CodeAstrogator.Core
 {
     /// <summary>
     /// In-process localhost MCP server (Teil A §A5) exposing the <c>permission_prompt</c> tool
-    /// referenced by <c>--permission-prompt-tool mcp__vsbridge__permission_prompt</c>. The CLI
+    /// referenced by <c>--permission-prompt-tool mcp__vsbridge__permission_prompt</c> — plus the model-facing
+    /// <c>show_path</c> / <c>show_image</c> display tools (<see cref="DisplayTools"/>). The CLI
     /// connects over HTTP (<c>--mcp-config</c>, <c>type:"http"</c>); every non-pre-approved tool
     /// call blocks on <c>tools/call</c> until the UI decides. Minimal HTTP/1.1 over a
     /// <see cref="TcpListener"/> on 127.0.0.1 — no http.sys URL-ACL needed in a non-admin VS
@@ -210,6 +211,15 @@ namespace CodeAstrogator.Core
             }
             if (method == "tools/call")
             {
+                // show_path / show_image: the model calls them directly (not the permission hook). The chat
+                // renders the card from the stream's tool_use; here we only validate and answer.
+                var calledTool = msg["params"]?.Value<string>("name");
+                if (DisplayTools.IsDisplayTool(calledTool))
+                {
+                    var (text, isError) = DisplayTools.Handle(calledTool!, msg["params"]?["arguments"] as JObject);
+                    return ("200 OK", DisplayTools.BuildResult(id, text, isError).ToString(Formatting.None), false);
+                }
+
                 var args = msg["params"]?["arguments"] as JObject ?? new JObject();
                 var toolName = args.Value<string>("tool_name") ?? "";
                 var input = args["input"] as JObject ?? new JObject();
@@ -293,37 +303,41 @@ namespace CodeAstrogator.Core
             },
         };
 
-        internal static JObject BuildToolsListResult(JToken? id) => new JObject
+        internal static JObject BuildToolsListResult(JToken? id)
         {
-            ["jsonrpc"] = "2.0",
-            ["id"] = id?.DeepClone(),
-            ["result"] = new JObject
+            var tools = new JArray
             {
-                ["tools"] = new JArray
+                new JObject
                 {
-                    new JObject
+                    ["name"] = ToolName,
+                    ["description"] = "Approve or deny a tool use requested by Claude. Returns allow (with the input to run) or deny (with a reason).",
+                    ["inputSchema"] = new JObject
                     {
-                        ["name"] = ToolName,
-                        ["description"] = "Approve or deny a tool use requested by Claude. Returns allow (with the input to run) or deny (with a reason).",
-                        ["inputSchema"] = new JObject
+                        ["type"] = "object",
+                        ["properties"] = new JObject
                         {
-                            ["type"] = "object",
-                            ["properties"] = new JObject
-                            {
-                                ["tool_name"] = new JObject { ["type"] = "string" },
-                                ["input"] = new JObject { ["type"] = "object" },
-                            },
-                            ["required"] = new JArray { "tool_name", "input" },
+                            ["tool_name"] = new JObject { ["type"] = "string" },
+                            ["input"] = new JObject { ["type"] = "object" },
                         },
-                        // Raises the CLI's MCP output limit for THIS tool only (default 25k tokens):
-                        // above it the CLI saves the result to a file and the prompt-tool check fails
-                        // ("invalid result"). Matters for an EDITED updatedInput of a big file (partial
-                        // accept). The CLI caps the value at 500k chars. Verified 2026-11-12, CLI 2.1.319.
-                        ["_meta"] = new JObject { ["anthropic/maxResultSizeChars"] = MaxResultSizeChars },
+                        ["required"] = new JArray { "tool_name", "input" },
                     },
+                    // Raises the CLI's MCP output limit for THIS tool only (default 25k tokens):
+                    // above it the CLI saves the result to a file and the prompt-tool check fails
+                    // ("invalid result"). Matters for an EDITED updatedInput of a big file (partial
+                    // accept). The CLI caps the value at 500k chars. Verified 2026-11-12, CLI 2.1.319.
+                    ["_meta"] = new JObject { ["anthropic/maxResultSizeChars"] = MaxResultSizeChars },
                 },
-            },
-        };
+            };
+            // show_path / show_image for the model (see DisplayTools)
+            foreach (var tool in DisplayTools.ToolDefinitions())
+                tools.Add(tool);
+            return new JObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = id?.DeepClone(),
+                ["result"] = new JObject { ["tools"] = tools },
+            };
+        }
 
         /// <summary>
         /// Largest unedited input (serialized chars) still echoed back as <c>updatedInput</c>. Above

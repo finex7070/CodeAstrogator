@@ -44,6 +44,15 @@ namespace CodeAstrogator.ToolWindows
         }
 
         /// <summary>Called by the tool window pane once the package is available.</summary>
+        /// <summary>Puts the keyboard focus into the chat's prompt field (toolbar button / hotkey): first
+        /// into the WebView2 itself, then the page focuses the composer. UI thread.</summary>
+        internal void FocusComposer()
+        {
+            Microsoft.VisualStudio.Shell.ThreadHelper.ThrowIfNotOnUIThread();
+            _webView.Focus();
+            _bridge?.FocusComposer();
+        }
+
         public void Initialize(CodeAstrogatorPackage package)
         {
             if (_initialized)

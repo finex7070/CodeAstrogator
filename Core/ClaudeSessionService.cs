@@ -348,16 +348,21 @@ namespace CodeAstrogator.Core
                     request.ImagePaths.Add(image);
             }
 
-            // Route tool permissions through the in-process MCP bridge (Teil A §A5),
-            // except in bypass mode (the CLI ignores the prompt tool there anyway).
+            // Route tool permissions through the in-process MCP bridge (Teil A §A5), except in bypass
+            // mode (the CLI ignores the prompt tool there anyway). The bridge's show_path / show_image
+            // tools are offered in every mode and pre-allowed (they only display something — no prompt).
             if (PermissionBridge?.IsAvailable == true
-                && !string.IsNullOrEmpty(PermissionBridge.McpConfigPath)
-                && Settings.PermissionMode != "bypass")
+                && !string.IsNullOrEmpty(PermissionBridge.McpConfigPath))
             {
                 request.ExtraArgs.Add("--mcp-config");
                 request.ExtraArgs.Add(ClaudeCliProcessHost.Quote(PermissionBridge.McpConfigPath!));
-                request.ExtraArgs.Add("--permission-prompt-tool");
-                request.ExtraArgs.Add(McpPermissionBridge.PermissionPromptToolRef);
+                request.ExtraArgs.Add("--allowedTools");
+                request.ExtraArgs.Add(DisplayTools.ShowPathRef + "," + DisplayTools.ShowImageRef);
+                if (Settings.PermissionMode != "bypass")
+                {
+                    request.ExtraArgs.Add("--permission-prompt-tool");
+                    request.ExtraArgs.Add(McpPermissionBridge.PermissionPromptToolRef);
+                }
                 // The CLI's default MCP tool-call timeout is short (≈ a minute) — a permission
                 // prompt / AskUserQuestion would "time out" long before a human answers. The
                 // effective wait is the config's `timeout` field (set on the bridge from the

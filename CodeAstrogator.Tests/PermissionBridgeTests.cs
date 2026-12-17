@@ -26,7 +26,8 @@ namespace CodeAstrogator.Tests
         {
             var r = McpPermissionBridge.BuildToolsListResult(new JValue(1));
             var tools = (JArray)r["result"]!["tools"]!;
-            Assert.Single(tools);
+            // the permission tool comes first; show_path / show_image follow (DisplayToolsTests)
+            Assert.Equal(3, tools.Count);
             Assert.Equal(McpPermissionBridge.ToolName, tools[0].Value<string>("name"));
             var props = tools[0]!["inputSchema"]!["properties"]!;
             Assert.NotNull(props["tool_name"]);

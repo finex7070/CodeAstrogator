@@ -108,6 +108,21 @@ namespace CodeAstrogator.Core
         public static bool IsRunnableFile(string? path) => RunnableExtensions.Contains(ExtensionOf(path));
 
         /// <summary>
+        /// Scripts whose default shell action RUNS them (batch, Windows Script Host, interpreters registered
+        /// by Python/Ruby/Perl/Git Bash/AutoHotkey …). <see cref="Decide"/> never shell-opens them anyway
+        /// (they are VS files), but "open with the default program" (the show_path card) must check this
+        /// first and edit them in VS instead.
+        /// </summary>
+        private static readonly HashSet<string> ScriptExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "bat", "cmd", "btm", "ps1", "psm1", "psd1", "ps1xml", "js", "mjs", "cjs", "vbs", "vbe", "jse", "wsf", "wsh",
+            "py", "pyw", "pyz", "rb", "rbw", "pl", "pm", "sh", "bash", "ahk", "lua", "php", "tcl",
+        };
+
+        /// <summary>True for a script the shell would run instead of opening (see <see cref="ScriptExtensions"/>).</summary>
+        public static bool IsScriptFile(string? path) => ScriptExtensions.Contains(ExtensionOf(path));
+
+        /// <summary>
         /// Routes a path: directories → Explorer, VS-owned types → the IDE, executables/installers →
         /// Explorer (never launched), and anything else that Windows has a real default program for →
         /// that program. Types with no association (an unknown extension, or one whose handler is just

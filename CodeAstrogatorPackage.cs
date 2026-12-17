@@ -25,7 +25,7 @@ namespace CodeAstrogator
     /// </summary>
     [PackageRegistration(UseManagedResourcesOnly = true, AllowsBackgroundLoading = true)]
     [Guid(CodeAstrogatorPackage.PackageGuidString)]
-    [ProvideMenuResource("Menus.ctmenu", 1)]
+    [ProvideMenuResource("Menus.ctmenu", 3)] // 3: button in the Standard toolbar + Alt+C — a bump makes VS re-read the command table
     [ProvideToolWindow(typeof(ClaudeChatWindow),
         Style = VsDockStyle.Tabbed,
         Orientation = ToolWindowOrientation.Right,
@@ -172,6 +172,15 @@ namespace CodeAstrogator
                 var window = await ShowToolWindowAsync(typeof(ClaudeChatWindow), 0, create: true, DisposalToken);
                 if (window?.Frame == null)
                     throw new NotSupportedException("Cannot create Code Astrogator tool window.");
+                // View menu / toolbar button / Alt+C: open or activate, then let the user type
+                // right away. Waits for the WebView2 on a first open; the bridge queues until the page is ready.
+                if (window is ClaudeChatWindow chat)
+                {
+                    try { await chat.GetBridgeAsync(); }
+                    catch { return; } // WebView2 failed to initialize — the window shows the error
+                    await JoinableTaskFactory.SwitchToMainThreadAsync();
+                    chat.FocusComposer();
+                }
             }).Task.Forget();
         }
 
