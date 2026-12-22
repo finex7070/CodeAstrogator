@@ -83,11 +83,12 @@ window is and what fills it, with a Compact button.
 
 Commands stream their output live into the card (■ stops just that command). Long-running work like a log
 capture keeps running in the background while you answer; tasks, background tasks and subagents are listed
-above the input, and the footer shows duration, tokens and the cost of the turn.
+above the input, and the footer shows duration, tokens and the cost of the turn. The Code Astrogator flies along: he takes
+off with your prompt, looks puzzled when Claude needs an answer, and lands when the turn is done.
 
 <p align="center">
   <img src="Screenshots/streaming-turn.png" alt="PowerShell card with live console output and a stop button" width="370" />
-  <img src="Screenshots/background-tasks.png" alt="Finished turn with the task list and a running background task above the input" width="370" />
+  <img src="Screenshots/background-tasks.png" alt="Finished turn with the task list, a background task and a background agent above the input, the rocket has landed" width="370" />
 </p>
 
 ### Answer questions with a click
@@ -96,6 +97,16 @@ Claude's questions are clickable cards. Several at once are paged, with a ✓ on
 
 <p align="center">
   <img src="Screenshots/interactive-question.png" alt="Paged question card with tabs and multi-select options" width="370" />
+</p>
+
+### Your chats stay at hand
+
+The latest chats sit in the header, older ones move to the history and later to the archive. Drag them where you want
+them; both lists can be searched, also by what was written.
+
+<p align="center">
+  <img src="Screenshots/chat-history.png" alt="Chat history with a search box, opened from the header" width="370" />
+  <img src="Screenshots/chat-archive.png" alt="Chat archive with older chats and its own search box" width="370" />
 </p>
 
 ### Remote Control
