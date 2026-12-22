@@ -57,6 +57,31 @@ namespace CodeAstrogator.Tests
         }
 
         [Theory]
+        [InlineData(@"\\evil\x\a.png", @"C:\Projects\App", false)]
+        [InlineData(@"\\evil\x\a.png", null, false)]
+        [InlineData(@"\\?\UNC\evil\x\a.png", @"C:\Projects\App", false)]
+        [InlineData(@"\\?\C:\a.png", @"C:\Projects\App", false)]
+        [InlineData(@"\/evil/x/a.png", @"C:\Projects\App", false)]
+        [InlineData(@"\\nas\code\App\a.png", @"\\NAS\code\App", true)]
+        [InlineData(@"\\nas\code\Other\a.png", @"\\nas\code\App", true)]
+        [InlineData(@"\\nas\private\a.png", @"\\nas\code\App", false)]
+        [InlineData(@"\\nas\code\..\..\..\evil\a.png", @"\\nas\code\App", true)] // ".." can't leave the share
+        [InlineData(@"\\evil\code\a.png", @"\\nas\code\App", false)]
+        [InlineData(@"C:\a.png", @"\\nas\code\App", true)]
+        public void NetworkPaths_AreOnlyTouchedOnTheWorkspacesOwnShare(string path, string? workspace, bool allowed)
+        {
+            foreach (var tool in new[] { DisplayTools.ShowPath, DisplayTools.ShowImage })
+            {
+                var touched = false;
+                bool Touch(string _) { touched = true; return true; }
+                var (_, isError) = DisplayTools.Handle(tool, new JObject { ["path"] = path }, Touch,
+                    _ => { touched = true; return false; }, _ => 10, workspace);
+                Assert.Equal(allowed, touched);
+                Assert.Equal(!allowed, isError);
+            }
+        }
+
+        [Theory]
         [InlineData(@"C:\a\b.png", true)]
         [InlineData("C:/a/b.png", true)]
         [InlineData(@"\\server\share\b.png", true)]

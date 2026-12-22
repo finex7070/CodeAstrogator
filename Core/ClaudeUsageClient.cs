@@ -140,8 +140,6 @@ namespace CodeAstrogator.Core
 
             var psi = new ProcessStartInfo
             {
-                FileName = exe,
-                Arguments = arguments,
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
@@ -150,6 +148,7 @@ namespace CodeAstrogator.Core
                 StandardOutputEncoding = Encoding.UTF8,
                 StandardErrorEncoding = Encoding.UTF8,
             };
+            CliStart.Apply(psi, exe, arguments);
 
             if (!string.IsNullOrEmpty(workingDirectory) && Directory.Exists(workingDirectory))
                 psi.WorkingDirectory = workingDirectory;

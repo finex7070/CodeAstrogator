@@ -97,11 +97,20 @@ namespace CodeAstrogator.Core
         /// Explorer instead. Script types VS edits as text (<c>bat</c>, <c>cmd</c>, <c>ps1</c>,
         /// <c>js</c>, …) are in <see cref="VsExtensions"/> and open in the IDE, which is safe.
         /// </summary>
-        private static readonly HashSet<string> RunnableExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        internal static readonly HashSet<string> RunnableExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "exe", "com", "scr", "pif", "cpl", "msc", "dll", "sys", "ocx", "drv",
             "msi", "msix", "msixbundle", "appx", "appxbundle", "msp", "mst",
             "vbs", "vbe", "jse", "wsf", "wsh", "hta", "jar", "gadget", "lnk", "url", "reg", "inf",
+            // scripts/bytecode in a compiled or packed form (nothing to edit)
+            "pyc", "pyo", "pyz", "pyzw", "wsc", "sct", "xbap", "jnlp", "air",
+            // installers, ClickOnce, diagnostics packages, updates
+            "application", "appref-ms", "appinstaller", "msu", "diagcab", "diagcfg", "diagpkg",
+            // help files run script; shell files that point to or start something else
+            "chm", "hlp", "settingcontent-ms", "scf", "shb", "shs", "job", "website", "msh", "msh1", "msh2",
+            "psc1", "library-ms", "search-ms", "searchconnector-ms", "theme", "themepack", "deskthemepack", "rdp",
+            // native Office add-ins and Access projects (documents, also with macros, open in Office as usual)
+            "xll", "wll", "accde", "accda", "mde", "mda", "ade", "adp",
         };
 
         /// <summary>True when handing the path to the shell would execute it (see <see cref="RunnableExtensions"/>).</summary>
@@ -109,14 +118,15 @@ namespace CodeAstrogator.Core
 
         /// <summary>
         /// Scripts whose default shell action RUNS them (batch, Windows Script Host, interpreters registered
-        /// by Python/Ruby/Perl/Git Bash/AutoHotkey …). <see cref="Decide"/> never shell-opens them anyway
-        /// (they are VS files), but "open with the default program" (the show_path card) must check this
-        /// first and edit them in VS instead.
+        /// by Python/Ruby/Perl/Git Bash/AutoHotkey …): edited in VS, never handed to the shell. Not all of them
+        /// are in <see cref="VsExtensions"/> (<c>pyw</c>, <c>ahk</c>, …), so <see cref="Decide"/> checks this list
+        /// itself — callers rely on it.
         /// </summary>
-        private static readonly HashSet<string> ScriptExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        internal static readonly HashSet<string> ScriptExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "bat", "cmd", "btm", "ps1", "psm1", "psd1", "ps1xml", "js", "mjs", "cjs", "vbs", "vbe", "jse", "wsf", "wsh",
-            "py", "pyw", "pyz", "rb", "rbw", "pl", "pm", "sh", "bash", "ahk", "lua", "php", "tcl",
+            "py", "pyw", "pyz", "rb", "rbw", "pl", "pm", "sh", "bash", "zsh", "ksh", "csh", "fish", "ahk", "au3",
+            "lua", "php", "tcl", "ps2", "ps2xml",
         };
 
         /// <summary>True for a script the shell would run instead of opening (see <see cref="ScriptExtensions"/>).</summary>
@@ -124,8 +134,8 @@ namespace CodeAstrogator.Core
 
         /// <summary>
         /// Routes a path: directories → Explorer, VS-owned types → the IDE, executables/installers →
-        /// Explorer (never launched), and anything else that Windows has a real default program for →
-        /// that program. Types with no association (an unknown extension, or one whose handler is just
+        /// Explorer (never launched), other scripts → the IDE (edited, never run), and anything else that
+        /// Windows has a real default program for → that program. Types with no association (an unknown extension, or one whose handler is just
         /// the "Open with…" picker) fall back to the IDE, which at least shows the bytes instead of
         /// popping a chooser dialog.
         /// <paramref name="hasDefaultProgram"/> is injectable for tests; null uses the shell lookup.
@@ -140,6 +150,8 @@ namespace CodeAstrogator.Core
                 return FileOpenTarget.VisualStudio;
             if (IsRunnableFile(path))
                 return FileOpenTarget.Explorer;
+            if (IsScriptFile(path))
+                return FileOpenTarget.VisualStudio;
 
             var ext = ExtensionOf(path);
             var probe = hasDefaultProgram ?? HasDefaultProgram;

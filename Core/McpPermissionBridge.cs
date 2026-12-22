@@ -68,6 +68,10 @@ namespace CodeAstrogator.Core
         /// </summary>
         internal int KeepAliveIntervalMs { get; set; } = 25_000;
 
+        /// <summary>The folder the CLI works in, set before each turn. Its network share is the only one
+        /// <see cref="DisplayTools"/> may touch.</summary>
+        public string? WorkspaceRoot { get; set; }
+
         private readonly string _authToken = Guid.NewGuid().ToString("n");
         private readonly System.Collections.Concurrent.ConcurrentDictionary<TcpClient, byte> _clients
             = new System.Collections.Concurrent.ConcurrentDictionary<TcpClient, byte>();
@@ -190,7 +194,9 @@ namespace CodeAstrogator.Core
         internal async Task<(string status, string? body, bool sessionHeader)> DispatchAsync(string requestBody, CancellationToken ct)
         {
             JObject msg;
-            try { msg = JObject.Parse(requestBody); }
+            // Keeps every string as sent: the input goes back as updatedInput and is what the CLI then runs —
+            // a timestamp argument must not come back in another format or time zone.
+            try { msg = NdjsonParser.ParseJson(requestBody); }
             catch { return ("400 Bad Request", null, false); }
 
             var method = msg.Value<string>("method") ?? "";
@@ -216,7 +222,8 @@ namespace CodeAstrogator.Core
                 var calledTool = msg["params"]?.Value<string>("name");
                 if (DisplayTools.IsDisplayTool(calledTool))
                 {
-                    var (text, isError) = DisplayTools.Handle(calledTool!, msg["params"]?["arguments"] as JObject);
+                    var (text, isError) = DisplayTools.Handle(calledTool!, msg["params"]?["arguments"] as JObject,
+                        workspace: WorkspaceRoot);
                     return ("200 OK", DisplayTools.BuildResult(id, text, isError).ToString(Formatting.None), false);
                 }
 
@@ -253,7 +260,7 @@ namespace CodeAstrogator.Core
         /// which produces the proper 400).</summary>
         private static string? TryGetMethod(string body)
         {
-            try { return JObject.Parse(body).Value<string>("method"); }
+            try { return NdjsonParser.ParseJson(body).Value<string>("method"); }
             catch { return null; }
         }
 

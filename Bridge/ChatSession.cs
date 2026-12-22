@@ -31,7 +31,7 @@ namespace CodeAstrogator.Bridge
         /// theme, …) lives in the enclosing <see cref="WebViewBridge"/> (the "chat host"). Every host→web message
         /// this class posts carries <c>tab</c> = <see cref="Id"/> (see docs/multi-session-tabs-plan.md).
         /// </summary>
-        internal sealed class ChatSession : IDisposable
+        internal sealed class ChatSession : IDisposable, ITurnReviewHost, IRemoteControlHost
         {
             private readonly WebViewBridge _host;
 
@@ -47,28 +47,7 @@ namespace CodeAstrogator.Bridge
             private bool _turnHadAssistantOutput; // gates the result-text fallback (decision #8)
             private bool _inFollowUpTurn;         // the running turn was started by the CLI (background task), not a prompt
             private bool _sessionStartAnnounced;  // "Session started" note, once per session (decision #9)
-            private IRemoteSession? _remoteTerminal; // Remote Control: CLI background session (or the console fallback)
-            private DateTime _remoteMirrorStamp;     // last-seen write time of the remote session's transcript
-            private long _remoteMirrorSize;          // …and its size (several writes within one timestamp tick)
-            private bool _remoteAdoptChecked;        // looked for a still-running background session once
-            private bool _remoteMirrorFromStart;     // adopted session: the shown chat may be stale → mirror the first look too
-            private string? _remoteProjectDir;       // ~\.claude\projects\<munged cwd> (guarded by _history)
-            // Prompting the remote session from the panel (RemotePromptSender): one prompt at a time; while Claude works
-            // there it waits here and goes out at the next "idle" poll. UI thread.
-            private string? _remotePendingPrompt;
-            // "Remote control" was clicked while a turn ran: two processes must not work on one conversation, so the
-            // start waits for the turn to let go (OnTurnReleased). UI thread.
-            private bool _remoteStartPending;
-            private const string RemotePendingMessage =
-                "Remote control starts as soon as Claude has finished this turn.";
-            private bool _remoteSending;
-            // Live mirror: what the page shows of the remote transcript (one JSON string per message) → only changes are
-            // posted (transcript.mirror). null = the page shows something else (rebuild on the next change). Guarded by
-            // _remoteMirrorLock (the status poll and the file watcher both mirror).
-            private System.Collections.Generic.List<string>? _remoteMirrorSent;
-            private readonly object _remoteMirrorLock = new object();
-            private System.IO.FileSystemWatcher? _remoteWatcher;
-            private string? _remoteWatchedFile;
+            private readonly RemoteControl _remote; // Remote Control of this tab's chat
             private bool _activeFileSessionEnabled = true; // per-session override (seeded from ActiveFileOnByDefault; AutoAddActiveFile has priority)
             private readonly McpPermissionBridge _permission; // in-process MCP permission server (§A5), one per tab
             // "Notify me" (opt-in): Windows notifications at turn end and for prompts that wait for the user.
@@ -98,7 +77,7 @@ namespace CodeAstrogator.Bridge
             // the edit tools). The shas ride along on the user message in the history.
             private JObject? _checkpointTurnMessage;    // user message of the turn about to start (UI thread)
             private CheckpointTurnState? _checkpointTurn; // in-flight turn: where to put the "after" snapshot
-            private string? _pendingRestoreNote;          // prepended to the next prompt after a rewind
+            private string? _launchedRestoreNote;         // the SessionRecord.RestoreNote the current turn's prompt carries
 
             private readonly System.Collections.Concurrent.ConcurrentDictionary<string, PendingPermission> _pendingPermissions
                 = new System.Collections.Concurrent.ConcurrentDictionary<string, PendingPermission>();
@@ -110,32 +89,26 @@ namespace CodeAstrogator.Bridge
             // CLI runs the tool as soon as the hook answers, which can beat the recording on another thread.
             // RecordPermissionMessage applies them; otherwise the card would sit on "Approved" + spinner
             // forever. Guarded by _history, cleared at turn end like _recordedPermissions.
-            private readonly System.Collections.Generic.Dictionary<string, bool> _earlyToolResults
-                = new System.Collections.Generic.Dictionary<string, bool>();
-            // ── "Review edits at end of turn" (opt-in, acceptEdits) ──────────────────
-            // All three are guarded by _turnReviewLock (written from the MCP/stream background threads,
-            // read/mutated on the UI thread). Baselines accumulate during a turn; the reviews are built at
-            // turn end and persist until every file is decided or "Keep all"/"Discard all". Further prompts
-            // are allowed meanwhile: the baselines of still-pending files are kept, so the next turn's edits
-            // join the same list, each file still compared against its content before Claude first touched it.
-            private readonly object _turnReviewLock = new object();
-            // path → pre-turn file content ("" = a file created this turn). First-touch capture only.
-            private readonly System.Collections.Generic.Dictionary<string, string> _turnEditBaselines
-                = new System.Collections.Generic.Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            // paths whose pristine content couldn't be snapshotted reliably (read failed / lost the write
-            // race) — never reviewed, so a bad read can't become a revert-to-empty target.
-            private readonly System.Collections.Generic.HashSet<string> _turnBaselineSkip
-                = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            // path → the cumulative review built at turn end (present ⇒ the next prompt is gated).
-            private readonly System.Collections.Generic.Dictionary<string, TurnReview> _turnReviews
-                = new System.Collections.Generic.Dictionary<string, TurnReview>(StringComparer.OrdinalIgnoreCase);
+            private readonly System.Collections.Generic.Dictionary<string, (bool IsError, string? Output)> _earlyToolResults
+                = new System.Collections.Generic.Dictionary<string, (bool IsError, string? Output)>();
+            private readonly TurnReviews _reviews; // "Review edits at end of turn" (opt-in, acceptEdits)
+
+            /// <summary>This tab's end-of-turn review.</summary>
+            internal TurnReviews Reviews => _reviews;
+
+            bool IChatTab.IsTurnRunning => _session.IsBusy;
+            bool ITurnReviewHost.IsReviewedElsewhere(string path) => _host.IsInOtherTabsTurnReview(this, path);
+            void IChatTab.Post(JObject message) => Post(message);
+            void IChatTab.Note(string text) => PostSystemNote(text);
+            void IChatTab.Error(string text) => PostNotify(text);
 
             private bool _closed; // this tab was disposed (the window may live on)
-            // A prompt.send that arrived while the session was still busy — the previous turn's "ready" reaches the
+            // A prompt.send (or slash.run) that arrived while the session was still busy — the previous turn's "ready" reaches the
             // page before the busy flag drops (see ClaudeSessionService.TurnReleased), and a queued prompt is sent
             // at once. Dropping it lost the prompt (the page had already shown it). Runs on TurnReleased. UI thread.
             private JObject? _deferredPrompt;
-            private bool _mayRestoreLast; // the first init may restore the workspace's last chat ("Restore last session")
+            // The page has this chat's messages. A chat in the strip gets them (and its MCP listener) when it is first shown.
+            private volatile bool _transcriptShown;
 
             // ── what the tabs share (owned by the host) ─────────────────────────────
             private CodeAstrogatorPackage _package => _host._package;
@@ -168,30 +141,33 @@ namespace CodeAstrogator.Bridge
             private void RetryPendingWorkspaceSwitch() => _host.RetryPendingWorkspaceSwitch();
 #pragma warning restore VSTHRD010
 
-            public ChatSession(WebViewBridge host, string id, bool mayRestoreLast)
+            public ChatSession(WebViewBridge host, string id)
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
                 _host = host;
                 Id = id;
-                _mayRestoreLast = mayRestoreLast;
                 _processHost = new ClaudeCliProcessHost();
                 _session = new ClaudeSessionService(_processHost);
                 _taskOutput = new TaskOutputWatcher(PostToolOutput);
+                _reviews = new TurnReviews(this, _editReview);
+                _remote = new RemoteControl(this, _host._remoteCli);
                 var opt = _package.GetOptions();
-                // seed the session from the persisted Model·Mode popover state (sticky across new
-                // chats + VS restarts); the popover writes these back via SaveOptions on each change
+                // seed the session from the mode chosen last (the popover writes it to the options on each change)
+                _mode.Model = opt.DefaultModel ?? "";
+                _mode.Effort = opt.DefaultEffortString;
+                _mode.Ultracode = opt.UltracodeEnabled;
+                _mode.PermissionMode = opt.PermissionModeString;
                 SyncSessionSettingsFromOptions();
                 _activeFileSessionEnabled = opt.ActiveFileOnByDefault; // initial per-session toggle = option default
 
                 // In-process MCP permission server (Teil A §A5), one per tab (own port + config file, so no
-                // routing inside the server). Best-effort: if it fails to start, IsAvailable stays false and
+                // routing inside the server); started when the chat is first shown. Best-effort: if it fails to start, IsAvailable stays false and
                 // edits fall back to the CLI default (no prompt flags).
                 _permission = new McpPermissionBridge
                 {
                     OnPermissionRequested = HandlePermissionRequestedAsync,
                     ToolTimeoutMs = PromptTimeoutMs(opt), // config `timeout` wins over the env var (CLI 2.1.178)
                 };
-                try { _permission.Start(); } catch { /* leave unavailable */ }
                 _session.PermissionBridge = _permission;
 
                 lock (_history)
@@ -220,18 +196,33 @@ namespace CodeAstrogator.Bridge
                 _closed = true;
                 _permission.Dispose(); // stops the MCP listener + deletes the config file
                 _taskOutput.Dispose(); // stop tailing any still-running command output
-                StopWatchingRemoteTranscript();
-                _remoteTerminal?.Dispose(); // stops polling; the session itself keeps running (re-adopted next start)
+                _remote.Dispose(); // the remote session itself keeps running (re-adopted next start)
             }
 
-            /// <summary>Remote control waits for this tab's turn to end (see <see cref="HandleRemoteStart"/>).</summary>
-            internal bool RemoteStartPending => _remoteStartPending;
+            /// <summary>This tab's Remote Control.</summary>
+            internal RemoteControl Remote => _remote;
 
             /// <summary>True while a turn of this tab runs (working or waiting for a permission/answer).</summary>
             internal bool IsBusy => _session.IsBusy;
 
             /// <summary>The chat this tab shows. Read under the history lock.</summary>
             internal SessionRecord Record => _record;
+
+            /// <summary>The CLI session ids that belong to this tab (the shown chat and the one its last turn ran in —
+            /// a new chat's record only takes over the CLI's id at the turn's end; same for a remote session).</summary>
+            internal IEnumerable<string> SessionIds
+            {
+                get
+                {
+                    yield return _record.Id;
+                    if (_session.SessionId is { Length: > 0 } attached)
+                        yield return attached;
+                    if (_turnSessionId is { Length: > 0 } running)
+                        yield return running;
+                    if (_remote.SessionId is { Length: > 0 } remote)
+                        yield return remote;
+                }
+            }
 
             /// <summary>Tokens this tab's CLI session reported so far (statusbar).</summary>
             internal long TotalTokens => _session.TotalTokens;
@@ -244,11 +235,72 @@ namespace CodeAstrogator.Bridge
             {
                 if (_closed)
                     return; // the page dropped this tab
+                if (msg.Value<string>("type") == "transcript.load")
+                    _transcriptShown = true; // also Remote Control's live copy
                 msg["tab"] = Id;
                 _host.Post(msg);
             }
-            /// <summary>Mirrors every persisted Model·Mode popover value onto the live session settings.
-            /// The WebUI renders these from the OPTIONS, so any drift between the two shows a control that
+
+            /// <summary>The user typed or attached something that was not sent yet (reported by the page).</summary>
+            internal bool HasDraft { get; set; }
+
+            /// <summary>A new chat nobody has used yet.</summary>
+            internal bool IsUnused
+            {
+                get
+                {
+                    lock (_history)
+                        return _record.Messages.Count == 0 && !HasDraft && !IsInUse;
+                }
+            }
+
+            /// <summary>Something would be lost or cut short if this chat left the strip.</summary>
+            internal bool IsInUse => HasDraft || _session.IsBusy || _backgroundTaskList.Count > 0 || _reviews.HasPending
+                || _deferredPrompt != null || _remote.IsActiveOrPending;
+            // Model, effort, Ultracode and permission mode of THIS tab. New tabs start with what was chosen last (the
+            // options); open tabs get theirs back after a restart (SessionRecord.Mode).
+            private readonly ChatModeSettings _mode = new ChatModeSettings();
+
+            /// <summary>Notes the tab's mode on the chat it shows, so it is saved with it.</summary>
+            private void StampMode()
+            {
+                lock (_history)
+                    _record.Mode = _mode.ToJson();
+            }
+
+            /// <summary>web→host model.set / effort.set / ultracode.set / permission.set. False = not one of them.</summary>
+            private bool HandleModeChange(JObject msg)
+            {
+                ThreadHelper.ThrowIfNotOnUIThread();
+                var options = _package.GetOptions();
+                switch (msg.Value<string>("type"))
+                {
+                    case "model.set":
+                        options.DefaultModel = _mode.Model = msg.Value<string>("model") ?? "";
+                        break;
+                    case "effort.set":
+                        if (ChatModeSettings.IsEffort(msg.Value<string>("effort")))
+                            options.DefaultEffortString = _mode.Effort = msg.Value<string>("effort")!;
+                        break;
+                    case "ultracode.set":
+                        options.UltracodeEnabled = _mode.Ultracode = msg.Value<bool?>("enabled") ?? false;
+                        break;
+                    case "permission.set":
+                        if (ChatModeSettings.IsPermissionMode(msg.Value<string>("mode")))
+                            options.PermissionModeString = _mode.PermissionMode = msg.Value<string>("mode")!;
+                        break;
+                    default:
+                        return false;
+                }
+                _package.SaveOptions(); // the start value of the next new tab
+                SyncSessionSettingsFromOptions();
+                StampMode();
+                SaveHistory();
+                return true;
+            }
+
+            /// <summary>Mirrors the tab's mode and every shared Model·Mode popover option onto the live session settings.
+            /// The WebUI renders the toggles from the OPTIONS, so any drift between the two shows a control that
             /// lies (most sharply "Review all edits at end of turn": the toggle read on while the turn ran
             /// with it off, so no baseline was captured and no end-of-turn review ever appeared). Called
             /// from the constructor, on every options change, and before each turn.
@@ -257,10 +309,10 @@ namespace CodeAstrogator.Bridge
             internal void SyncSessionSettingsFromOptions()
             {
                 var opt = _package.GetOptions();
-                _session.Settings.Model = string.IsNullOrEmpty(opt.DefaultModel) ? null : opt.DefaultModel;
-                _session.Settings.Effort = opt.DefaultEffortString;
-                _session.Settings.Ultracode = opt.UltracodeEnabled;
-                _session.Settings.PermissionMode = opt.PermissionModeString;
+                _session.Settings.Model = string.IsNullOrEmpty(_mode.Model) ? null : _mode.Model;
+                _session.Settings.Effort = _mode.Effort;
+                _session.Settings.Ultracode = _mode.Ultracode;
+                _session.Settings.PermissionMode = _mode.PermissionMode;
                 _session.Settings.ReviewEditsAtTurnEnd = opt.ReviewEditsAtTurnEnd;
                 _session.Settings.McpToolTimeoutMs = PromptTimeoutMs(opt);
                 _session.Settings.PromptSuggestions = opt.PromptSuggestions;
@@ -277,7 +329,7 @@ namespace CodeAstrogator.Bridge
                 var hasAttachments = msg["attachments"] is JArray { Count: > 0 };
                 if (string.IsNullOrWhiteSpace(text) && !hasAttachments)
                     return;
-                if (_session.IsBusy)
+                if (_session.IsBusy || _remote.IsStarting)
                 {
                     // The page only sends while it shows "ready" — so this is the previous turn winding down (or a
                     // follow-up turn the CLI just started). Hold it and run it once the session lets go.
@@ -285,7 +337,7 @@ namespace CodeAstrogator.Bridge
                     return;
                 }
                 // A pending post-turn edit review no longer gates the next prompt: its changes keep being
-                // collected (see CarryTurnReviewIntoNextTurn).
+                // collected (see TurnReviews.BeginTurn).
 
                 var typedText = text; // what the user actually typed — shown in the bubble + title
 
@@ -332,11 +384,11 @@ namespace CodeAstrogator.Bridge
                             : ":" + sel.Value.top + "-" + sel.Value.bottom;
                     display.Add(new JObject { ["name"] = afName, ["path"] = _activeDocs.CurrentPath! + lineSuffix });
                 }
-                if (RemoteSessionActive)
+                if (_remote.IsActive)
                 {
                     // Remote Control owns the conversation: the prompt goes into the running remote session (typed into
                     // its input box, see RemotePromptSender); the live mirror then shows it. Files as @-references only.
-                    SendRemotePrompt(BuildReferenceText(text, references));
+                    _remote.SubmitPrompt(BuildReferenceText(text, references), held: msg.Value<bool?>("held") == true);
                     return;
                 }
                 // Images go along as base64 image blocks in the stream-json message — the CLI downscales them
@@ -405,6 +457,7 @@ namespace CodeAstrogator.Bridge
                 // so a turn can never run with settings the UI does not display (see
                 // SyncSessionSettingsFromOptions). RunTurnAsync pins the mode right after this.
                 SyncSessionSettingsFromOptions();
+                StampMode();
 
                 _turnHadAssistantOutput = false;
                 _inFollowUpTurn = false;       // a turn the user started (its footer starts a new sum)
@@ -413,7 +466,7 @@ namespace CodeAstrogator.Bridge
                 _toasts.Remove(ToastTag(TurnToastTag));  // the user is back — the last "finished" notification is done
                 lock (_history)
                     _record.PromptSuggestion = null; // it predicted this prompt — used up either way
-                CarryTurnReviewIntoNextTurn(); // a pending review keeps collecting this turn's changes
+                _reviews.BeginTurn(); // a pending review keeps collecting this turn's changes
 
                 // Checkpoint bookkeeping for this turn (UI-thread reads; the snapshot itself runs below,
                 // off-thread, before the CLI starts). A slash-command turn has no user message, so it
@@ -434,26 +487,28 @@ namespace CodeAstrogator.Bridge
                     }
                     : null;
 
+                _package.ReloadAutoApprovePatterns();
+
                 // A rewind since the last prompt → tell Claude where the files were rolled back to, so it
                 // doesn't keep reasoning about a file state that no longer exists. Consumed once.
-                var restoreNote = _pendingRestoreNote;
-                _pendingRestoreNote = null;
+                var restoreNote = _record.RestoreNote;
+                _record.RestoreNote = null;
+                Post(new JObject { ["type"] = "rewind.undoable", ["id"] = null }); // the conversation moves on from here
+                _launchedRestoreNote = restoreNote; // back again when the turn is stopped before it started
                 if (!string.IsNullOrEmpty(restoreNote))
                     text = restoreNote + "\n\n" + text;
 
                 _package.JoinableTaskFactory.RunAsync(async () =>
                 {
-                    await TaskScheduler.Default;
-                    if (checkpointsOn)
-                    {
-                        // ConfigureAwait(false): inside a JoinableTask the default would resume on the
-                        // main thread, and the turn must keep running off it.
-                        await TakePreTurnCheckpointAsync(cwd!, sessionKey, turnKey, checkpointMessage)
-                            .ConfigureAwait(false);
-                    }
                     try
                     {
-                        await _session.RunTurnAsync(text, options.ClaudeExecutablePath, cwd, images);
+                        // Called right here on the UI thread, so the session is busy at once: Stop, a tab close and
+                        // the workspace switch have to see the turn while its checkpoint is still being taken. The
+                        // checkpoint and everything after it run off this thread (see RunTurnAsync).
+                        await _session.RunTurnAsync(text, options.ClaudeExecutablePath, cwd, images,
+                            stopped => checkpointsOn
+                                ? TakePreTurnCheckpointAsync(cwd!, sessionKey, turnKey, checkpointMessage, stopped)
+                                : Task.CompletedTask);
                     }
                     catch (Exception ex)
                     {
@@ -498,7 +553,7 @@ namespace CodeAstrogator.Bridge
                     && _session.EditsRouteThroughHook
                     && EditReviewSession.IsReviewableTool(req.ToolName))
                 {
-                    CaptureTurnBaseline(req.ToolName, req.Input);
+                    _reviews.Capture(req.ToolName, req.Input);
                     PostAutoApprovedEditCard(req.RequestId, req.ToolName, req.Input);
                     return Task.FromResult(new PermissionDecision { Behavior = "allow" });
                 }
@@ -514,11 +569,12 @@ namespace CodeAstrogator.Bridge
                     && _session.LaunchedPermissionMode == "acceptEdits")
                     return Task.FromResult(new PermissionDecision { Behavior = "allow" });
 
-                // a command/MCP key exists → offer the "Always" button (add a pattern + approve)
-                var canApproveAlways = !isQuestion && AutoApproveKey(req.ToolName, req.Input) != null;
-                var approveAlwaysSuggestions = canApproveAlways
+                // a command/MCP key exists → offer the "Always" button (add a pattern + approve), as long as there is a
+                // pattern that would really stop the prompts
+                var approveAlwaysSuggestions = !isQuestion && AutoApproveKey(req.ToolName, req.Input) != null
                     ? AutoApproveSuggestions(req.ToolName, req.Input)
                     : null;
+                var canApproveAlways = approveAlwaysSuggestions?.Count > 0;
 
                 var diff0 = isQuestion ? null : BuildPermissionDiff(req.ToolName, req.Input); // file read off the UI thread
 
@@ -594,6 +650,7 @@ namespace CodeAstrogator.Bridge
                         if (diff != null)
                             card["diff"] = diff;
                     }
+                    pending.Card = (JObject)card.DeepClone();
                     Post(card);
                     PostStatus("waiting-permission");
                     NotifyToast(req.RequestId, isQuestion
@@ -612,15 +669,19 @@ namespace CodeAstrogator.Bridge
                 ThreadHelper.ThrowIfNotOnUIThread();
                 var requestId = msg.Value<string>("requestId") ?? "";
                 var allow = msg.Value<string>("behavior") == "allow";
+                var reason = allow ? "" : (msg.Value<string>("reason") ?? "").Trim();
+                if (reason.Length > 4000)
+                    reason = reason.Substring(0, 4000);
                 var p = ResolvePending(requestId, allow ? "allow" : "deny",
-                    allow ? null : msg.Value<string>("message"), allow ? msg["updatedInput"] as JObject : null);
+                    allow ? null : reason.Length == 0 ? "User rejected" : "The user rejected this and said: " + reason,
+                    allow ? msg["updatedInput"] as JObject : null);
                 if (p == null)
                     return; // unknown/stale (e.g. mock)
                 _editReview.Close(requestId); // a chat Approve-all/Reject-all closes any open editor review
                 // Persist the decided card so it survives a reload (transcript.load role "permission").
                 RecordPermissionMessage(p, allow ? "approved" : "rejected");
                 if (!allow)
-                    PostSystemNote("Permission denied by user"); // decision #20
+                    PostSystemNote("Permission denied by user" + (reason.Length == 0 ? "" : ": “" + reason + "”")); // decision #20
                 // Approving an ExitPlanMode plan exits plan mode: the next turn must NOT run with
                 // --permission-mode plan (Claude couldn't execute the approved plan), so switch to
                 // acceptEdits and push the new mode to the UI selector (mode.update, NOT SendSessionInit
@@ -650,9 +711,9 @@ namespace CodeAstrogator.Bridge
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
                 _session.Settings.PlanMode = false;       // legacy flag, kept consistent
+                _mode.PermissionMode = "acceptEdits"; // this tab only: nobody chose it as the start value of new tabs
                 _session.Settings.PermissionMode = "acceptEdits";
-                _package.GetOptions().PermissionModeString = "acceptEdits";
-                _package.SaveOptions();
+                StampMode();
                 Post(new JObject
                 {
                     ["type"] = "mode.update",
@@ -763,12 +824,13 @@ namespace CodeAstrogator.Bridge
                     _record.UpdatedAtUtc = DateTime.UtcNow;
                     if (status == "approved")
                     {
-                        if (_earlyToolResults.TryGetValue(p.RequestId, out var isError))
+                        if (_earlyToolResults.TryGetValue(p.RequestId, out var early))
                         {
                             // the tool already finished — record the outcome right away
                             _earlyToolResults.Remove(p.RequestId);
-                            earlyStatus = isError ? "failed" : "applied";
+                            earlyStatus = early.IsError ? "failed" : "applied";
                             rec["status"] = earlyStatus;
+                            RecordPermissionOutput(rec, early.IsError, early.Output);
                         }
                         else
                         {
@@ -863,59 +925,6 @@ namespace CodeAstrogator.Bridge
 
             // ── "Review edits at end of turn" (opt-in, acceptEdits) ──────────────────
 
-            /// <summary>Snapshots a file's pristine (pre-turn) content the FIRST time it is edited this turn.
-            /// Runs on the MCP background thread while the CLI is blocked on our reply, so the read is
-            /// guaranteed to happen before the write lands. A file we can't snapshot reliably (unreadable, or
-            /// an Edit/MultiEdit whose old_string isn't in the read content ⇒ the write already landed) is
-            /// recorded as "skip" and never reviewed — so a bad read can't become a revert-to-empty target.</summary>
-            private void CaptureTurnBaseline(string toolName, JObject input)
-            {
-                var path = input.Value<string>("file_path");
-                if (string.IsNullOrEmpty(path))
-                    return;
-                lock (_turnReviewLock)
-                {
-                    if (_turnEditBaselines.ContainsKey(path!) || _turnBaselineSkip.Contains(path!))
-                        return; // first-touch only
-                    try
-                    {
-                        if (!System.IO.File.Exists(path))
-                        {
-                            _turnEditBaselines[path!] = ""; // a file created this turn → empty baseline (isNew)
-                            return;
-                        }
-                        var content = System.IO.File.ReadAllText(path);
-                        if (!BaselineMatchesEdit(toolName, input, content))
-                        {
-                            _turnBaselineSkip.Add(path!); // lost the write race → don't trust this as pristine
-                            return;
-                        }
-                        _turnEditBaselines[path!] = content;
-                    }
-                    catch { _turnBaselineSkip.Add(path!); }
-                }
-            }
-
-            /// <summary>For Edit/MultiEdit the pristine file must still contain the first old_string; if not,
-            /// the write already landed and the read is post-edit. Write replaces the whole file → always ok.</summary>
-            private static bool BaselineMatchesEdit(string toolName, JObject input, string content)
-            {
-                string Norm(string s) => s.Replace("\r\n", "\n").Replace("\r", "\n");
-                var c = Norm(content);
-                if (toolName == "Edit")
-                {
-                    var os = input.Value<string>("old_string") ?? "";
-                    return os.Length == 0 || c.IndexOf(Norm(os), StringComparison.Ordinal) >= 0;
-                }
-                if (toolName == "MultiEdit")
-                {
-                    var first = (input["edits"] as JArray)?.FirstOrDefault() as JObject;
-                    var os = first?.Value<string>("old_string") ?? "";
-                    return os.Length == 0 || c.IndexOf(Norm(os), StringComparison.Ordinal) >= 0;
-                }
-                return true; // Write
-            }
-
             /// <summary>Posts the pre-decided green "approved" card for an edit auto-approved by the review-at-
             /// turn-end hook (same shape the acceptEdits/bypass tool.use path uses), and records it so a later
             /// tool.result upgrades it to Applied/Failed. Runs synchronously on the MCP thread, BEFORE the hook
@@ -964,328 +973,7 @@ namespace CodeAstrogator.Bridge
                     }
                     return; // feature off / not acceptEdits this turn
                 }
-
-                // Snapshot the state under the lock; the notes are posted outside it (PostSystemNote takes
-                // the history lock, and nesting the two in one order only would be a trap for later edits).
-                System.Collections.Generic.Dictionary<string, string>? baselines = null;
-                int skipped;
-                lock (_turnReviewLock)
-                {
-                    skipped = _turnBaselineSkip.Count;
-                    if (_turnEditBaselines.Count > 0)
-                        baselines = new System.Collections.Generic.Dictionary<string, string>(_turnEditBaselines, StringComparer.OrdinalIgnoreCase);
-                }
-                if (skipped > 0)
-                    PostBaselineSkipNote(skipped);
-                if (baselines == null)
-                    return;
-
-                var files = new JArray();
-                var built = new System.Collections.Generic.Dictionary<string, TurnReview>(StringComparer.OrdinalIgnoreCase);
-                System.Collections.Generic.Dictionary<string, TurnReview> previous;
-                lock (_turnReviewLock)
-                    previous = new System.Collections.Generic.Dictionary<string, TurnReview>(_turnReviews, StringComparer.OrdinalIgnoreCase);
-                var otherTabs = 0;
-                foreach (var kv in baselines)
-                {
-                    var path = kv.Key;
-                    var baseline = kv.Value;
-                    // Another tab already reviews this file (both changed it): one review per file — a second one
-                    // would revert to ITS baseline and wipe the other tab's edits. It stays in that tab's list.
-                    if (_host.IsInOtherTabsTurnReview(this, path))
-                    {
-                        otherTabs++;
-                        continue;
-                    }
-                    string current;
-                    bool exists;
-                    try
-                    {
-                        exists = System.IO.File.Exists(path);
-                        current = exists ? System.IO.File.ReadAllText(path) : "";
-                    }
-                    catch { continue; } // unreadable now → skip
-                    if (!exists) continue; // edited then deleted this turn → nothing to review on disk
-
-                    // Still pending from an earlier turn and untouched since: keep that review as it is (with
-                    // the decisions already made in the editor).
-                    if (previous.TryGetValue(path, out var earlier) && earlier.Current == current)
-                    {
-                        built[path] = earlier;
-                        files.Add(TurnReviewFileEntry(path, earlier.Session));
-                        continue;
-                    }
-
-                    // Model the whole-file change as a Write: old = baseline, new = current disk content.
-                    var input = new JObject { ["file_path"] = path, ["content"] = current };
-                    EditReviewSession session;
-                    try { session = EditReviewSession.Build("Write", input, () => baseline); }
-                    catch { continue; }
-                    if (!session.HasHunks) continue; // edited then reverted to identical → drop
-
-                    built[path] = new TurnReview { Session = session, Baseline = baseline, IsNew = baseline.Length == 0, Current = current };
-                    files.Add(TurnReviewFileEntry(path, session));
-                }
-
-                lock (_turnReviewLock)
-                {
-                    _turnReviews.Clear();
-                    foreach (var kv in built)
-                        _turnReviews[kv.Key] = kv.Value;
-                }
-                if (otherTabs > 0)
-                    PostSystemNote(otherTabs == 1
-                        ? "1 changed file is already in another tab's review list — review it there."
-                        : otherTabs + " changed files are already in another tab's review list — review them there.");
-                if (files.Count == 0)
-                {
-                    // a carried-over list whose files all ended up unchanged (edited back) → empty it
-                    if (previous.Count > 0)
-                        Post(new JObject { ["type"] = "editReview.turnListClear" });
-                    return;
-                }
-                Post(new JObject { ["type"] = "editReview.turnList", ["files"] = files });
-
-                // Any changed file that's ALREADY open gets its inline review attached immediately, so the
-                // green/red diff shows without the user having to click the chip first (files not open are
-                // attached on demand when their chip is clicked). AttachIfOpen marshals to the UI thread
-                // internally, so this is safe from the session-event background thread (the analyzer can't see
-                // the marshaling — hence the suppression; FinalizeTurnFileReview only runs on the UI thread).
-    #pragma warning disable VSTHRD010
-                foreach (var kv in built)
-                    _editReview.AttachIfOpen(kv.Key, kv.Value.Session, () => FinalizeTurnFileReview(kv.Key), () => PostTurnFileState(kv.Key));
-    #pragma warning restore VSTHRD010
-            }
-
-            /// <summary>Re-posts the pending changed-files list after a WebView reload so the UI (and the gate)
-            /// survive the reload. No-op when nothing is pending.</summary>
-            private void RepostTurnReviewList()
-            {
-                ThreadHelper.ThrowIfNotOnUIThread();
-                JArray files;
-                lock (_turnReviewLock)
-                {
-                    if (_turnReviews.Count == 0)
-                        return;
-                    files = new JArray();
-                    foreach (var kv in _turnReviews)
-                        files.Add(TurnReviewFileEntry(kv.Key, kv.Value.Session));
-                }
-                Post(new JObject { ["type"] = "editReview.turnList", ["files"] = files });
-            }
-
-            internal bool HasPendingTurnReview()
-            {
-                lock (_turnReviewLock)
-                    return _turnReviews.Count > 0;
-            }
-
-            /// <summary>Builds a changed-files list entry with the still-open added/removed line counts (a file
-            /// leaves the list only when fully reviewed, so every listed file's hunks are still pending).</summary>
-            private static JObject TurnReviewFileEntry(string path, EditReviewSession session)
-            {
-                int added = 0, removed = 0;
-                foreach (var h in session.Hunks)
-                {
-                    added += h.AddedLines.Count;
-                    removed += h.DeletedLines.Count;
-                }
-                return new JObject
-                {
-                    ["path"] = path,
-                    ["name"] = System.IO.Path.GetFileName(path),
-                    ["added"] = added,
-                    ["removed"] = removed,
-                    ["allDecided"] = session.AllDecided, // chip's Finish button is enabled only when true
-                };
-            }
-
-            /// <summary>Reports files whose pristine content could not be captured (the write had already
-            /// landed, or the read failed). Those are deliberately never reviewed — reverting against an
-            /// untrustworthy baseline would destroy content — but staying quiet about it made the feature
-            /// look broken instead of partial.</summary>
-            private void PostBaselineSkipNote(int skipped) =>
-                PostSystemNote(skipped == 1
-                    ? "1 changed file could not be reviewed: its pre-edit baseline was not readable."
-                    : skipped + " changed files could not be reviewed: their pre-edit baselines were not readable.");
-
-            /// <summary>A new prompt starts. Without a pending review everything starts fresh (as before). With one,
-            /// the pending files keep their baselines — this turn's edits are captured first-touch for the other
-            /// files and the list is rebuilt cumulatively at turn end. Open in-editor reviews are closed first:
-            /// they lock the buffer read-only, and Claude may edit those very files now (the reviews themselves
-            /// stay, with their decisions, and are re-attached at turn end). UI thread.</summary>
-            private void CarryTurnReviewIntoNextTurn()
-            {
-                ThreadHelper.ThrowIfNotOnUIThread();
-                bool pending;
-                lock (_turnReviewLock)
-                {
-                    pending = _turnReviews.Count > 0;
-                    _turnBaselineSkip.Clear();
-                    if (!pending)
-                    {
-                        _turnEditBaselines.Clear();
-                    }
-                    else
-                    {
-                        // only the still-pending files carry their baseline over; anything else (decided,
-                        // edited back to identical) gets a fresh first-touch baseline if Claude edits it again
-                        foreach (var path in _turnEditBaselines.Keys.Where(p => !_turnReviews.ContainsKey(p)).ToList())
-                            _turnEditBaselines.Remove(path);
-                    }
-                }
-                if (pending)
-                    CloseOwnTurnReviews();
-            }
-
-            /// <summary>The review actions (open/finish/keep/discard) rewrite files — not while a turn may be
-            /// editing them. The WebUI greys them out meanwhile; this is the authoritative half.</summary>
-            private bool TurnReviewActionBlocked()
-            {
-                if (!_session.IsBusy)
-                    return false;
-                PostSystemNote("Wait until the turn has finished before reviewing the changed files.");
-                return true;
-            }
-
-            /// <summary>Clears all captured baselines and pending reviews (session change, Keep/Discard all).</summary>
-            private void ResetTurnReviewState()
-            {
-                lock (_turnReviewLock)
-                {
-                    _turnEditBaselines.Clear();
-                    _turnBaselineSkip.Clear();
-                    _turnReviews.Clear();
-                }
-            }
-
-            /// <summary>web→host editReview.openTurnFile: open the changed file in the in-editor review with the
-            /// pre-turn baseline swapped in (read-only) and per-hunk Accept/Reject. UI thread.</summary>
-            private void HandleOpenTurnFile(string path)
-            {
-                ThreadHelper.ThrowIfNotOnUIThread();
-                if (TurnReviewActionBlocked())
-                    return;
-                TurnReview? review;
-                lock (_turnReviewLock)
-                    _turnReviews.TryGetValue(path ?? "", out review);
-                if (review == null)
-                    return; // stale (already decided / cleared)
-                try { _editReview.OpenForPath(path!, review.Session, () => FinalizeTurnFileReview(path!), () => PostTurnFileState(path!)); }
-                catch (Exception ex) { PostNotify("Could not open the changed file for review: " + ex.Message); }
-            }
-
-            /// <summary>web→host editReview.finishTurnFile: the user pressed Finish (editor toolbar or the chat
-            /// chip) to complete a file whose every change is decided → commit it and drop it from the list.
-            /// Ignored unless every hunk is decided (the chip's button is disabled until then anyway). UI thread.</summary>
-            private void HandleFinishTurnFile(string path)
-            {
-                ThreadHelper.ThrowIfNotOnUIThread();
-                if (TurnReviewActionBlocked())
-                    return;
-                TurnReview? review;
-                lock (_turnReviewLock)
-                    _turnReviews.TryGetValue(path ?? "", out review);
-                if (review == null || !review.Session.AllDecided)
-                    return;
-                FinalizeTurnFileReview(path!);
-            }
-
-            /// <summary>Re-posts one file's "all changes decided?" flag so the chat chip can enable/disable its
-            /// Finish button. Fired by the adorner on every decide/reset (via the onStateChanged callback).</summary>
-            private void PostTurnFileState(string path)
-            {
-                bool allDecided;
-                lock (_turnReviewLock)
-                {
-                    if (!_turnReviews.TryGetValue(path ?? "", out var review))
-                        return;
-                    allDecided = review.Session.AllDecided;
-                }
-                Post(new JObject { ["type"] = "editReview.turnFileState", ["path"] = path, ["allDecided"] = allDecided });
-            }
-
-            /// <summary>Called by the EditReviewController once every hunk of a post-turn file is decided:
-            /// writes the accepted/rejected reconstruction to disk (or deletes a fully-rejected new file),
-            /// drops the file from the list, and unblocks the composer once the list is empty. UI thread.</summary>
-            private void FinalizeTurnFileReview(string path)
-            {
-                ThreadHelper.ThrowIfNotOnUIThread();
-                TurnReview? review;
-                lock (_turnReviewLock)
-                    _turnReviews.TryGetValue(path ?? "", out review);
-                if (review == null)
-                    return;
-
-                var updated = review.Session.BuildUpdatedInput(); // Write → { content }; null = all rejected
-                var finalContent = updated != null ? (updated.Value<string>("content") ?? "") : review.Baseline;
-                var deleteFile = review.IsNew && updated == null; // a created file, rejected in full → remove it
-                // Open in the editor → commit through the buffer; not open (e.g. finished from the chat chip after
-                // the tab was closed) → write the reconstruction straight to disk.
-                if (_editReview.IsReviewing(path!))
-                    _editReview.CommitPath(path!, finalContent, deleteFile);
-                else
-                    RevertOnDisk(path!, finalContent, deleteFile);
-
-                lock (_turnReviewLock)
-                {
-                    _turnReviews.Remove(path!);
-                    // decided — a later edit (e.g. a follow-up turn) needs a fresh first-touch baseline
-                    _turnEditBaselines.Remove(path!);
-                }
-                Post(new JObject { ["type"] = "editReview.turnFileDone", ["path"] = path });
-            }
-
-            /// <summary>web→host editReview.keepAll: accept every changed file as-is (no disk changes), close any
-            /// open review, and clear the list + gate.</summary>
-            private void HandleKeepAllTurnReviews()
-            {
-                ThreadHelper.ThrowIfNotOnUIThread();
-                if (TurnReviewActionBlocked())
-                    return;
-                CloseOwnTurnReviews(); // restore any open review buffers to the applied content
-                ResetTurnReviewState();
-                Post(new JObject { ["type"] = "editReview.turnListClear" });
-            }
-
-            /// <summary>web→host editReview.discardAll: revert every changed file to its pre-turn baseline
-            /// (delete files created this turn), then clear the list + gate. Files currently open in a review go
-            /// through the controller (buffer + save); the rest are written to disk directly.</summary>
-            private void HandleDiscardAllTurnReviews()
-            {
-                ThreadHelper.ThrowIfNotOnUIThread();
-                if (TurnReviewActionBlocked())
-                    return;
-                System.Collections.Generic.List<(string path, string baseline, bool isNew)> items;
-                lock (_turnReviewLock)
-                    items = _turnReviews.Select(kv => (kv.Key, kv.Value.Baseline, kv.Value.IsNew)).ToList();
-                foreach (var (path, baseline, isNew) in items)
-                {
-                    if (_editReview.IsReviewing(path))
-                        _editReview.CommitPath(path, baseline, isNew); // open review → write baseline to buffer + save, or delete+close
-                    else
-                        RevertOnDisk(path, baseline, isNew);
-                }
-                ResetTurnReviewState();
-                Post(new JObject { ["type"] = "editReview.turnListClear" });
-            }
-
-            /// <summary>Reverts a not-currently-reviewed file on disk: restore its pre-turn baseline, or delete a
-            /// file created this turn. Best-effort.</summary>
-            private static void RevertOnDisk(string path, string baseline, bool deleteFile)
-            {
-                try
-                {
-                    if (deleteFile)
-                    {
-                        if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
-                    }
-                    else
-                    {
-                        System.IO.File.WriteAllText(path, baseline);
-                    }
-                }
-                catch { /* best effort */ }
+                _reviews.BuildAndPost();
             }
 
             // ── pattern-based auto-approve (Settings + "Always" button) ──────────────
@@ -1314,12 +1002,21 @@ namespace CodeAstrogator.Bridge
                 var cmd = input?.Value<string>("command") ?? input?.Value<string>("cmd") ?? input?.Value<string>("script");
                 if (string.IsNullOrWhiteSpace(cmd))
                     return new List<string>();
+                // The strict check cannot take this command apart (substitution, script block, …): only its exact
+                // text can be approved for the future, and only when that contains no "*" (= wildcard).
+                if (!ShellCommandSplitter.CanBeCovered(cmd!, toolName))
+                    return cmd!.IndexOf('*') < 0 ? new List<string> { cmd!.Trim() } : new List<string>();
                 // Real sub-commands only (variable assignments dropped); each becomes a reusable
                 // glob pattern with quoted argument values wildcarded.
                 var commands = ShellCommandSplitter.ExtractCommands(cmd!);
                 if (commands.Count == 0)
                     commands = new List<string> { cmd!.Trim() };
-                return commands.Select(ShellCommandSplitter.Wildcardize)
+                // `python -c "…"` must not become `python -c *` (= any code): such a command is offered as it is
+                return commands.Select(c =>
+                    {
+                        var wildcard = ShellCommandSplitter.Wildcardize(c);
+                        return AutoApproveRisk.Warn(wildcard) == null ? wildcard : c;
+                    })
                     .Where(p => !string.IsNullOrWhiteSpace(p))
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList();
@@ -1347,7 +1044,7 @@ namespace CodeAstrogator.Bridge
                 // Auto-approve only when EVERY meaningful sub-command is covered by an approved pattern
                 // (see ShellCommandSplitter.IsCommandCovered) — never silently approve a chain just
                 // because one of several &-joined parts matches.
-                return ShellCommandSplitter.IsCommandCovered(cmd!, patterns);
+                return ShellCommandSplitter.IsCommandCovered(cmd!, patterns, toolName);
             }
 
             /// <summary>Appends a pattern to the saved list (skips duplicates) and persists. UI thread.</summary>
@@ -1388,8 +1085,7 @@ namespace CodeAstrogator.Bridge
                 if (p == null)
                     return; // unknown/stale
                 RecordPermissionMessage(p, "approved");
-                if (_session.IsBusy)
-                    PostStatus("working");
+                PostStatusAfterDecision(); // other prompts may still be open — "working" would expire their cards
             }
 
             /// <summary>Inline-diff payload for Edit/Write (v1); other tools show their JSON input.</summary>
@@ -1454,7 +1150,7 @@ namespace CodeAstrogator.Bridge
                     PostSystemNote("Stop the current turn first to " + action + ".");
                     return true;
                 }
-                if (HasPendingTurnReview())
+                if (_reviews.HasPending)
                 {
                     PostSystemNote("Review the changed files above before you " + action + ".");
                     return true;
@@ -1475,37 +1171,56 @@ namespace CodeAstrogator.Bridge
                 _session.ResetSession();
                 _sessionStartAnnounced = false;
                 _activeFileSessionEnabled = ActiveFileDefaultOn; // per-session override resets to the option default
+                _host.SyncStripOrder();
                 SendSessionInit();
                 SendActiveFile();
                 SaveHistory();
+                _host.SendSessionList(); // the chat this one replaced is in the history now
             }
 
             /// <summary>
-            /// First render after `ready`: re-attach the in-progress session (WebView reload),
-            /// restore the workspace's most recent session (if enabled), or start empty.
+            /// First render (after `ready`, or for a chat that just came into the strip). With <paramref name="show"/> the
+            /// whole chat; else only what the strip shows — the messages follow when it is selected (<see cref="Show"/>).
+            /// A chat in use always gets everything: it posts live messages.
             /// </summary>
-            internal void SendInitialSession()
+            internal void SendInitialSession(bool show)
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
-
-                SessionRecord? restore = null;
+                bool empty;
                 lock (_history)
+                    empty = _record.Messages.Count == 0;
+                if (!show && !empty && !IsInUse)
                 {
-                    if (_record.Messages.Count > 0)
-                    {
-                        restore = _record; // WebView reloaded mid-session
-                    }
-                    else if (_mayRestoreLast && _package.GetOptions().RestoreLastSession)
-                    {
-                        // the most recent chat not already open in another tab (one chat, one tab)
-                        var id = _history.ToSessionList().OfType<JObject>()
-                            .Select(s => s.Value<string>("id"))
-                            .FirstOrDefault(i => !string.IsNullOrEmpty(i) && !_history.IsOpen(i!));
-                        if (!string.IsNullOrEmpty(id))
-                            restore = SwitchRecord(id!);
-                    }
-                    _mayRestoreLast = false; // once: a WebView reload re-shows what is open, a new tab starts empty
+                    _transcriptShown = false;
+                    SendSessionInit(transcriptFollows: true);
+                    return;
                 }
+                StartPermissionBridge();
+                SendWholeSession();
+            }
+
+            /// <summary>The chat is selected: catches up on what a chat in the background was spared.</summary>
+            internal void Show()
+            {
+                ThreadHelper.ThrowIfNotOnUIThread();
+                StartPermissionBridge();
+                if (!_transcriptShown)
+                    SendWholeSession();
+            }
+
+            private void StartPermissionBridge()
+            {
+                try { _permission.Start(); } catch { /* leave unavailable */ }
+            }
+
+            private void SendWholeSession()
+            {
+                ThreadHelper.ThrowIfNotOnUIThread();
+                _transcriptShown = true;
+
+                SessionRecord? restore;
+                lock (_history)
+                    restore = _record.Messages.Count > 0 ? _record : null;
 
                 if (restore == null)
                 {
@@ -1513,28 +1228,36 @@ namespace CodeAstrogator.Bridge
                     return;
                 }
 
-                AttachToRecord(restore);
+                // A page reload (crash, F5) while this chat runs or keeps background tasks: the session is attached
+                // already, and attaching again would kill its process.
+                if (!_session.IsBusy && !(restore.HasCliSession
+                    && string.Equals(_session.SessionId, restore.Id, StringComparison.OrdinalIgnoreCase)))
+                    AttachToRecord(restore);
                 SendSessionInit();      // session.init first — it resets the transcript view…
                 SendTranscript(restore); // …then the messages land on the clean slate
-                RepostTurnReviewList(); // WebView reloaded mid-review → restore the list + the send gate
+                _reviews.Repost(); // WebView reloaded mid-review → restore the list + the send gate
+                RepostRunningTurn();
             }
 
-            private void HandleSessionLoad(string sessionId)
+            /// <summary>The page was reloaded while a turn runs: bring back its status, the answer being streamed and
+            /// the prompts that still wait — the CLI blocks on those, so a lost card would hang the turn. UI thread.</summary>
+            private void RepostRunningTurn()
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
-                if (TurnRunningBlocks("switch sessions"))
+                if (!_session.IsBusy)
                     return;
-                SessionRecord? record;
-                lock (_history)
-                    record = SwitchRecord(sessionId);
-                if (record == null)
-                    return;
-
-                AttachToRecord(record);
-                _activeFileSessionEnabled = ActiveFileDefaultOn; // per-session override resets to the option default
-                SendSessionInit();
-                SendActiveFile();
-                SendTranscript(record);
+                if (_streamingAssistant is { } streaming)
+                {
+                    var id = streaming.Value<string>("id");
+                    Post(new JObject { ["type"] = "assistant.start", ["id"] = id });
+                    Post(new JObject { ["type"] = "assistant.delta", ["id"] = id, ["text"] = streaming.Value<string>("text") });
+                }
+                foreach (var pending in _pendingPermissions.Values)
+                {
+                    if (pending.Card != null)
+                        Post((JObject)pending.Card.DeepClone());
+                }
+                PostStatusAfterDecision();
             }
 
             /// <summary>Rename modal in the UI (§5.1) — UI updates its title optimistically.</summary>
@@ -1550,68 +1273,9 @@ namespace CodeAstrogator.Bridge
                 bool renamed;
                 lock (_history)
                     renamed = _history.Rename(
-                        string.IsNullOrEmpty(sessionId) ? _record.Id : sessionId!, title);
+                        string.IsNullOrEmpty(sessionId) || _history.Find(sessionId!) == null ? _record.Id : sessionId!, title);
                 if (renamed)
                     SaveHistory();
-            }
-
-            /// <summary>
-            /// Deletes a session from the history (web → host <c>session.delete</c>, confirmed in the UI).
-            /// If the active session was deleted, behaves like "new chat" (fresh empty session + re-init).
-            /// Always re-sends <c>session.list</c> so an open history popover refreshes in place.
-            /// </summary>
-            private void HandleSessionDelete(string? sessionId)
-            {
-                ThreadHelper.ThrowIfNotOnUIThread();
-                if (string.IsNullOrEmpty(sessionId))
-                    return;
-
-                // Deleting the *active* session while its turn runs would behave like "new chat" mid-turn
-                // (orphaned process). Deleting any other session is harmless.
-                if (_session.IsBusy)
-                {
-                    string currentId;
-                    lock (_history)
-                        currentId = _record.Id;
-                    if (sessionId == currentId)
-                    {
-                        PostSystemNote("Stop the current turn first to delete the active session.");
-                        return;
-                    }
-                }
-
-                bool deleted, wasCurrent;
-                lock (_history)
-                {
-                    wasCurrent = ReferenceEquals(_history.Find(sessionId!), _record);
-                    (deleted, _) = _history.Delete(sessionId!);
-                    if (deleted && wasCurrent)
-                        _record = _history.StartNew();
-                }
-                if (!deleted)
-                    return;
-
-                SaveHistory();
-
-                if (wasCurrent)
-                {
-                    _session.ResetSession();
-                    _sessionStartAnnounced = false;
-                    _activeFileSessionEnabled = ActiveFileDefaultOn; // per-session override resets to the option default
-                    // The deleted session's pending post-turn review goes with it (edits stay on disk).
-                    if (HasPendingTurnReview())
-                    {
-                        CloseOwnTurnReviews();
-                        ResetTurnReviewState();
-                    }
-                    SendSessionInit();                // resets the transcript view to the fresh session (clears the UI review list)
-                    SendActiveFile();
-                }
-
-                JArray sessions;
-                lock (_history)
-                    sessions = _history.ToSessionList();
-                Post(new JObject { ["type"] = "session.list", ["sessions"] = sessions });
             }
 
             /// <summary>Shows the chat with this id instead of the current one (call under the _history lock): the
@@ -1619,6 +1283,7 @@ namespace CodeAstrogator.Bridge
             /// shown record, or null when the id is unknown (nothing changes then).</summary>
             private SessionRecord? SwitchRecord(string id)
             {
+                ThreadHelper.ThrowIfNotOnUIThread();
                 var found = _history.Find(id);
                 if (found == null)
                     return null;
@@ -1627,6 +1292,7 @@ namespace CodeAstrogator.Bridge
                     _history.Close(_record);
                     _history.Open(found.Id);
                     _record = found;
+                    _host.SyncStripOrder();
                 }
                 return found;
             }
@@ -1643,14 +1309,17 @@ namespace CodeAstrogator.Bridge
             private void SendTranscript(SessionRecord record)
             {
                 ThreadHelper.ThrowIfNotOnUIThread(); // every caller re-inits the session on the UI thread first
-                lock (_remoteMirrorLock)
-                    _remoteMirrorSent = null; // the page shows the record now — a running mirror rebuilds on its next change
+                _remote.PageReplaced(); // a running mirror rebuilds on its next change
                 JArray messages;
                 lock (_history)
                 {
                     messages = new JArray();
                     foreach (var m in record.Messages)
-                        messages.Add(m.DeepClone());
+                    {
+                        // still being streamed → re-sent as a live message (RepostRunningTurn)
+                        if (!(_session.IsBusy && ReferenceEquals(m, _streamingAssistant)))
+                            messages.Add(m.DeepClone());
+                    }
                 }
                 MarkAttachmentExistence(messages); // flag which attachment files still exist (previewable)
 
@@ -1664,11 +1333,21 @@ namespace CodeAstrogator.Bridge
                     ["promptSuggestion"] = _package.GetOptions().PromptSuggestions ? record.PromptSuggestion : null,
                 });
                 PostCheckpointExpiry(record); // grey out rewind buttons whose snapshot the retention sweep took
+                if (ReferenceEquals(record, _record) && !_session.IsBusy)
+                    PostUndoableRewind();
             }
 
             private void HandleSlashRun(string command, string? args)
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
+
+                // The remote session owns the conversation: a local turn on it (or a fresh chat underneath it) would be
+                // a second writer. The page locks the menu; this is the authoritative half.
+                if (_remote.IsActive && command != "/login" && command != "/logout" && command != "/help")
+                {
+                    PostNotify("Remote control is running — end the remote session to use " + command + " here.", "warning", 8000);
+                    return;
+                }
 
                 switch (command)
                 {
@@ -1687,7 +1366,11 @@ namespace CodeAstrogator.Bridge
                         break;
                     default:
                         if (_session.IsBusy)
+                        {
+                            // like a prompt (see HandlePromptSend): the page sends it on "ready", just before the flag drops
+                            _deferredPrompt = new JObject { ["type"] = "slash.run", ["command"] = command, ["args"] = args };
                             return;
+                        }
                         var prompt = string.IsNullOrEmpty(args) ? command : command + " " + args;
                         RecordMessage(new JObject
                         {
@@ -1702,95 +1385,131 @@ namespace CodeAstrogator.Bridge
                 }
             }
 
-            // ── remote control (interactive `claude --remote-control` in the VS terminal) ──
+            // ── remote control (see RemoteControl) ────────────────────────────────
 
-            private void HandleRemoteStart()
+            bool IRemoteControlHost.RemoteConsoleInOtherTab => _host.RemoteConsoleInOtherTab(this);
+            string? IRemoteControlHost.RemoteLimitReached
+            {
+                get
+                {
+                    ThreadHelper.ThrowIfNotOnUIThread();
+                    return _host.RemoteLimitReached(this);
+                }
+            }
+            bool IRemoteControlHost.IsFirstTab => _host.IsFirstTab(this);
+            bool IRemoteControlHost.HasHeldPrompt => _deferredPrompt != null;
+            CancellationToken IRemoteControlHost.ShutdownToken => _package.DisposalToken;
+            Task IRemoteControlHost.EndLocalProcessAsync() => _session.ShutdownAsync();
+            void IRemoteControlHost.Run(Func<Task> work) => _package.JoinableTaskFactory.RunAsync(work).Task.Forget();
+
+            IReadOnlyCollection<string> IRemoteControlHost.SessionIdsOfOtherTabs
+            {
+                get
+                {
+                    ThreadHelper.ThrowIfNotOnUIThread();
+                    return _host.SessionIdsOfOtherTabs(this);
+                }
+            }
+
+            void IRemoteControlHost.ReleaseHeldPrompt()
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
+                ReleaseHeldPrompt();
+            }
 
-                if (_session.IsBusy)
-                {
-                    if (_host.RemoteRunsInOtherTab(this))
-                    {
-                        PostRemoteTerminalState("error", "Remote control already runs in another tab — end it there first.");
-                        return;
-                    }
-                    _remoteStartPending = true; // started by OnTurnReleased
-                    PostRemoteTerminalState("pending", RemotePendingMessage);
-                    return;
-                }
-                _remoteStartPending = false;
-                if (HasPendingTurnReview() && !RemoteSessionActive)
-                {
-                    // Remote control takes the chat over — a pending end-of-turn review would be stranded (and a
-                    // remote start armed during the turn used to fail on the list that turn just built): keep the
-                    // changes as they are, like "Keep all".
-                    CloseOwnTurnReviews();
-                    ResetTurnReviewState();
-                    Post(new JObject { ["type"] = "editReview.turnListClear" });
-                    PostSystemNote("Changed files kept as they are — remote control takes over this chat.");
-                }
-                if (RemoteSessionActive)
-                {
-                    // already running (e.g. UI reloaded) — re-announce the current state
-                    PostRemoteSessionState();
-                    return;
-                }
-                if (_host.RemoteRunsInOtherTab(this))
-                {
-                    PostRemoteTerminalState("error", "Remote control already runs in another tab — end it there first.");
-                    return;
-                }
+            void IRemoteControlHost.CheckWorkspaceSwitch()
+            {
+                ThreadHelper.ThrowIfNotOnUIThread();
+                CheckWorkspaceSwitch();
+            }
 
-                var exe = ClaudeExecutableLocator.Locate(_package.GetOptions().ClaudeExecutablePath);
-                if (exe == null)
+            string? IRemoteControlHost.WorkspaceDirectory
+            {
+                get
                 {
-                    PostRemoteTerminalState("error", "Claude CLI not found — set the executable path via the gear menu → Advanced options.");
-                    return;
+                    ThreadHelper.ThrowIfNotOnUIThread();
+                    return _package.GetSolutionDirectory();
                 }
+            }
 
-                // Resume the current chat's CLI session if it has one (≥1 turn); otherwise start fresh.
-                string? resumeId;
-                string title;
+            (string? SessionId, string Title) IRemoteControlHost.CurrentChat
+            {
+                get
+                {
+                    lock (_history)
+                        return (_record.HasCliSession ? _record.Id : null, _record.Title);
+                }
+            }
+
+            string? IRemoteControlHost.LocateCli() =>
+                ClaudeExecutableLocator.Locate(_package.GetOptions().ClaudeExecutablePath);
+
+            bool IRemoteControlHost.KnowsChat(string sessionId)
+            {
+                lock (_history)
+                    return _history.Contains(sessionId);
+            }
+
+            async Task IRemoteControlHost.OnUiAsync(Action action)
+            {
+                await _package.JoinableTaskFactory.SwitchToMainThreadAsync();
+                action();
+            }
+
+            void IRemoteControlHost.KeepPendingReview()
+            {
+                if (!_reviews.HasPending)
+                    return;
+                _reviews.KeepAll();
+                PostSystemNote("Changed files kept as they are — remote control takes over this chat.");
+            }
+
+            void IRemoteControlHost.ShowImportedSessions(IReadOnlyList<ImportedCliSession> sessions)
+            {
+                ThreadHelper.ThrowIfNotOnUIThread();
+                SessionRecord? latest = null;
                 lock (_history)
                 {
-                    resumeId = _record.HasCliSession ? _record.Id : null;
-                    title = _record.Title;
+                    foreach (var s in sessions)
+                    {
+                        var record = _history.Import(s.SessionId, s.Title, s.Messages, s.UpdatedAtUtc, s.ContextTokens);
+                        if (latest == null || record.UpdatedAtUtc > latest.UpdatedAtUtc)
+                            latest = record;
+                    }
+                    SwitchRecord(latest!.Id);
                 }
 
-                var cwd = _package.GetSolutionDirectory();
-                // remote control refuses an untrusted workspace — pre-accept it (best-effort).
-                ClaudeWorkspaceTrust.EnsureTrusted(cwd);
+                AttachToRecord(latest!);
+                _activeFileSessionEnabled = ActiveFileDefaultOn; // per-session override resets to the option default
+                SendSessionInit();
+                SendActiveFile();
+                SendTranscript(latest!);
+                PostSystemNote(sessions.Count == 1
+                    ? "Remote session imported"
+                    : $"Remote control ended — {sessions.Count} sessions imported (latest loaded)");
+                SaveHistory();
+            }
 
-                PostRemoteTerminalState("starting");
-
-                _package.JoinableTaskFactory.RunAsync(async () =>
+            /// <summary>Runs the prompt (or slash command) that was held back while the previous turn or the start of
+            /// Remote Control had the session. With Remote Control on it goes there. UI thread.</summary>
+            private void ReleaseHeldPrompt()
+            {
+                ThreadHelper.ThrowIfNotOnUIThread();
+                var msg = _deferredPrompt;
+                if (msg == null || _disposed || _remote.IsStarting)
+                    return;
+                _deferredPrompt = null;
+                if (msg.Value<string>("type") != "slash.run")
                 {
-                    // This chat's own CLI process may still be alive (finishing a prompt suggestion right after the
-                    // turn, or kept for background tasks). `--resume` of a session that is still running starts a COPY
-                    // under a new id (CLI 2.1.33x) — end it first so the remote session continues this very chat.
-                    await _session.ShutdownAsync().ConfigureAwait(false);
-                    // CLI 2.1.29x+: a background session (no window; link/QR in the panel). Older: the console.
-                    var caps = await ClaudeCliCapabilities.GetAsync(exe).ConfigureAwait(false);
-                    IRemoteSession session = caps.SupportsBackgroundSessions
-                        ? new BackgroundRemoteSession()
-                        : new RemoteTerminalLauncher();
-                    await _package.JoinableTaskFactory.SwitchToMainThreadAsync();
-                    AttachRemoteSession(session);
-
-                    // The name the session gets in the Claude app's list
-                    var name = string.IsNullOrWhiteSpace(title) || title == "Untitled" ? "Code Astrogator" : title;
-                    bool ok;
-                    try { ok = await session.StartAsync(exe, resumeId, cwd, name, _package.DisposalToken); }
-                    catch { ok = false; }
-
-                    await _package.JoinableTaskFactory.SwitchToMainThreadAsync();
-                    if (ok)
-                        PostRemoteSessionState(resumeId != null);
-                    else
-                        PostRemoteTerminalState("error",
-                            "Couldn't start remote control" + (session.LastError != null ? ": " + session.LastError : "."));
-                }).Task.Forget();
+                    msg["held"] = true;
+                    HandlePromptSend(msg); // still busy (a follow-up turn took the flag)? → held again until it ends
+                    return;
+                }
+                var command = msg.Value<string>("command") ?? "";
+                var args = msg.Value<string>("args");
+                if (_remote.IsActive) // not possible there → back into the input instead of dropping it
+                    Post(new JObject { ["type"] = "composer.append", ["text"] = string.IsNullOrEmpty(args) ? command : command + " " + args });
+                HandleSlashRun(command, args);
             }
 
             /// <summary>The prompt text with its file references as plain @-references (no inline images).</summary>
@@ -1806,217 +1525,10 @@ namespace CodeAstrogator.Bridge
                 return sb.ToString();
             }
 
-            /// <summary>A prompt from the panel while Remote Control runs: sent now, or held while Claude works there.</summary>
-            private void SendRemotePrompt(string text)
-            {
-                ThreadHelper.ThrowIfNotOnUIThread();
-                if (_remoteTerminal is not BackgroundRemoteSession bg || bg.BackgroundId == null)
-                {
-                    PostRemotePrompt("error", "Prompts from the panel need a remote session that runs in the background "
-                        + "(Claude Code CLI 2.1.29x or newer). Use the terminal instead.");
-                    return;
-                }
-                if (_remoteSending || _remotePendingPrompt != null)
-                {
-                    PostRemotePrompt("error", "A prompt is already on its way to the remote session.");
-                    return;
-                }
-                if (string.Equals(bg.Activity, "busy", StringComparison.OrdinalIgnoreCase))
-                {
-                    _remotePendingPrompt = text;
-                    PostRemotePrompt("queued");
-                    return;
-                }
-                StartRemoteSend(bg, text);
-            }
-
-            private void StartRemoteSend(BackgroundRemoteSession bg, string text)
-            {
-                ThreadHelper.ThrowIfNotOnUIThread();
-                var exe = ClaudeExecutableLocator.Locate(_package.GetOptions().ClaudeExecutablePath);
-                var id = bg.BackgroundId;
-                if (exe == null || id == null)
-                {
-                    PostRemotePrompt("error", "Claude CLI not found.");
-                    return;
-                }
-                var cwd = _package.GetSolutionDirectory();
-                _remoteSending = true;
-                PostRemotePrompt("sending");
-                _package.JoinableTaskFactory.RunAsync(async () =>
-                {
-                    await TaskScheduler.Default;
-                    string? error;
-                    try { error = await RemotePromptSender.SendAsync(exe, id, text, cwd, _package.DisposalToken).ConfigureAwait(false); }
-                    catch (Exception ex) { error = ex.Message; }
-                    await _package.JoinableTaskFactory.SwitchToMainThreadAsync();
-                    _remoteSending = false;
-                    PostRemotePrompt(error == null ? "sent" : "error", error);
-                    if (error == null && _remoteTerminal == bg)
-                        MirrorRemoteTranscript(bg); // show it right away
-                }).Task.Forget();
-            }
-
-            /// <summary>Status poll / file change (any thread): a held prompt goes out once the remote session is idle.</summary>
-            private void FlushRemotePrompt(IRemoteSession session)
-            {
-                if (!string.Equals(session.Activity, "idle", StringComparison.OrdinalIgnoreCase))
-                    return;
-                _package.JoinableTaskFactory.RunAsync(async () =>
-                {
-                    await _package.JoinableTaskFactory.SwitchToMainThreadAsync();
-                    var text = _remotePendingPrompt;
-                    if (text == null || _remoteSending || _remoteTerminal != session
-                        || session is not BackgroundRemoteSession bg || !bg.IsActive)
-                        return;
-                    _remotePendingPrompt = null;
-                    StartRemoteSend(bg, text);
-                }).Task.Forget();
-            }
-
-            /// <summary>web→host <c>remote.cancelPrompt</c>: take back a held prompt (it stays in the page's input).</summary>
-            private void CancelRemotePrompt()
-            {
-                ThreadHelper.ThrowIfNotOnUIThread();
-                if (_remotePendingPrompt == null)
-                    return;
-                _remotePendingPrompt = null;
-                PostRemotePrompt("cancelled");
-            }
-
-            /// <summary>host→web <c>remote.prompt { state: sending|queued|sent|error|cancelled, message? }</c>.</summary>
-            private void PostRemotePrompt(string state, string? message = null)
-            {
-                var msg = new JObject { ["type"] = "remote.prompt", ["state"] = state };
-                if (message != null)
-                    msg["message"] = message;
-                Post(msg);
-            }
-
-            /// <summary>Makes <paramref name="session"/> the current remote session and wires its events.</summary>
-            private void AttachRemoteSession(IRemoteSession session)
-            {
-                ThreadHelper.ThrowIfNotOnUIThread();
-                if (_remoteTerminal != null)
-                {
-                    _remoteTerminal.Ended -= OnRemoteTerminalEnded;
-                    _remoteTerminal.Changed -= OnRemoteSessionChanged;
-                    _remoteTerminal.Dispose();
-                }
-                _remoteTerminal = session;
-                StopWatchingRemoteTranscript();
-                lock (_remoteMirrorLock)
-                {
-                    _remoteMirrorStamp = DateTime.MinValue;
-                    _remoteMirrorSize = 0;
-                }
-                _remoteMirrorFromStart = false;
-                _remotePendingPrompt = null;
-                // the CLI's transcript folder for this workspace (GetSolutionDirectory is UI-thread-only)
-                var projectDir = CliSessionReader.GetProjectDirectory(_package.GetSolutionDirectory() ?? "");
-                lock (_history)
-                    _remoteProjectDir = projectDir;
-                session.Ended += OnRemoteTerminalEnded;
-                session.Changed += OnRemoteSessionChanged;
-            }
-
-            /// <summary>Remote sessions from before a VS restart (or a reload of the tool window), once per bridge:
-            /// <list type="bullet">
-            /// <item>one that <b>ended while VS was closed</b> (PC shut down, ended from the phone, …) never got its
-            /// end-of-session import — its conversation is imported into the chat's history now and the leftover
-            /// registry entry removed (<c>claude rm</c>), so this happens once;</item>
-            /// <item>one <b>still running</b> on the current chat is adopted: the panel locks again instead of
-            /// letting a prompt race it.</item>
-            /// </list></summary>
-            internal void TryAdoptRemoteSession()
-            {
-                ThreadHelper.ThrowIfNotOnUIThread();
-                if (_remoteAdoptChecked || RemoteSessionActive)
-                    return;
-                _remoteAdoptChecked = true;
-                var importEnded = _host.IsFirstTab(this);
-                var exe = ClaudeExecutableLocator.Locate(_package.GetOptions().ClaudeExecutablePath);
-                if (exe == null)
-                    return;
-                string? currentId;
-                lock (_history)
-                    currentId = _record.HasCliSession ? _record.Id : null;
-                var cwd = _package.GetSolutionDirectory();
-                var projectDir = CliSessionReader.GetProjectDirectory(cwd ?? "");
-
-                _package.JoinableTaskFactory.RunAsync(async () =>
-                {
-                    try
-                    {
-                        var caps = await ClaudeCliCapabilities.GetAsync(exe).ConfigureAwait(false);
-                        if (!caps.SupportsBackgroundSessions)
-                            return;
-                        var run = await ClaudeBackgroundSessions.RunAsync(exe, "agents --json --all", cwd, 30000, _package.DisposalToken)
-                            .ConfigureAwait(false);
-                        var background = ClaudeBackgroundSessions.ParseAgents(run.Output)
-                            .Where(s => s.Kind == "background" && !string.IsNullOrEmpty(s.Id) && !string.IsNullOrEmpty(s.SessionId))
-                            .ToList();
-
-                        // ended while VS was closed → read the transcripts of this workspace's chats (off the UI thread);
-                        // once per window — the first tab does it, every tab only adopts its own running session
-                        var ended = new List<(BackgroundSessionInfo Info, ImportedCliSession Transcript)>();
-                        if (projectDir != null && importEnded)
-                        {
-                            foreach (var s in background.Where(s => ClaudeBackgroundSessions.HasEnded(s)))
-                            {
-                                bool known;
-                                lock (_history)
-                                    known = _history.Contains(s.SessionId!);
-                                if (!known)
-                                    continue;
-                                var transcript = CliSessionReader.ImportTranscript(
-                                    System.IO.Path.Combine(projectDir, s.SessionId + ".jsonl"));
-                                if (transcript != null)
-                                    ended.Add((s, transcript));
-                            }
-                        }
-
-                        await _package.JoinableTaskFactory.SwitchToMainThreadAsync();
-                        var removed = new List<string>();
-                        foreach (var (info, transcript) in ended)
-                        {
-                            if (ImportEndedRemoteSession(transcript))
-                                removed.Add(info.Id!);
-                        }
-                        if (removed.Count > 0)
-                        {
-                            // drop the leftover registry entries (the transcripts stay) — best-effort, off the UI thread
-                            _ = Task.Run(async () =>
-                            {
-                                foreach (var id in removed)
-                                    await ClaudeBackgroundSessions.RunAsync(exe, "rm " + id, cwd, 30000, CancellationToken.None)
-                                        .ConfigureAwait(false);
-                            });
-                        }
-
-                        var running = currentId == null ? null : background.FirstOrDefault(s =>
-                            string.Equals(s.SessionId, currentId, StringComparison.OrdinalIgnoreCase)
-                            && !ClaudeBackgroundSessions.HasEnded(s));
-                        if (running == null || RemoteSessionActive || _session.IsBusy)
-                            return;
-                        var session = new BackgroundRemoteSession();
-                        AttachRemoteSession(session);
-                        _remoteMirrorFromStart = true; // the chat may have moved on on the phone while VS was closed
-                        session.Adopt(exe, cwd, running);
-                        PostRemoteSessionState();
-                        PostSystemNote("Remote control is still running for this chat");
-                    }
-                    catch
-                    {
-                        // best-effort — nothing adopted
-                    }
-                }).Task.Forget();
-            }
-
             /// <summary>Puts the conversation of a remote session that ended while VS was closed into its chat
             /// (the CLI transcript is authoritative — it has every turn, local and remote) and reloads the view
             /// when it is the open chat. False when the open chat is busy (left for the next start).</summary>
-            private bool ImportEndedRemoteSession(ImportedCliSession transcript)
+            bool IRemoteControlHost.ImportEndedSession(ImportedCliSession transcript)
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
                 bool isCurrent;
@@ -2041,146 +1553,11 @@ namespace CodeAstrogator.Bridge
                 }
                 else
                 {
-                    PostSystemNote($"Remote session \"{record.Title}\" imported to the history — it ended while Visual Studio was closed");
+                    _host.PostNotify($"The remote session \"{record.Title}\" ended while Visual Studio was closed. Its messages are in the chat (history).", "info", 10000);
                 }
                 return true;
             }
 
-            /// <summary>Background thread: the remote session polled. Updates the panel (link/QR once known,
-            /// busy/idle) and mirrors the conversation into the transcript when its file changed — so what is done
-            /// from the phone shows up here live.</summary>
-            private void OnRemoteSessionChanged()
-            {
-                var session = _remoteTerminal;
-                if (session == null || !session.IsActive)
-                    return;
-                PostRemoteSessionState();
-                WatchRemoteTranscript(session);
-                MirrorRemoteTranscript(session);
-#pragma warning disable VSTHRD010 // thread-agnostic: marshals to the UI thread itself
-                FlushRemotePrompt(session);
-#pragma warning restore VSTHRD010
-            }
-
-            /// <summary>Mirrors on every write of the session's transcript (debounced) instead of only at the 3 s status
-            /// poll — the panel follows the remote conversation within a fraction of a second. Any thread.</summary>
-            private void WatchRemoteTranscript(IRemoteSession session)
-            {
-                var sessionId = session.SessionId;
-                string? projectDir;
-                lock (_history)
-                    projectDir = _remoteProjectDir;
-                if (string.IsNullOrEmpty(sessionId) || projectDir == null || !System.IO.Directory.Exists(projectDir))
-                    return;
-                var file = sessionId + ".jsonl";
-                lock (_remoteMirrorLock)
-                {
-                    if (_remoteWatchedFile == file && _remoteWatcher != null)
-                        return;
-                    _remoteWatcher?.Dispose();
-                    _remoteWatchedFile = file;
-                    try
-                    {
-                        var watcher = new System.IO.FileSystemWatcher(projectDir, file)
-                        {
-                            NotifyFilter = System.IO.NotifyFilters.LastWrite | System.IO.NotifyFilters.Size,
-                        };
-                        var debounce = new System.Threading.Timer(_ =>
-                        {
-                            var current = _remoteTerminal;
-                            if (current == session && current.IsActive)
-                                MirrorRemoteTranscript(current);
-                        }, null, System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
-                        watcher.Changed += (_, __) => debounce.Change(250, System.Threading.Timeout.Infinite);
-                        watcher.Disposed += (_, __) => debounce.Dispose();
-                        watcher.EnableRaisingEvents = true;
-                        _remoteWatcher = watcher;
-                    }
-                    catch
-                    {
-                        _remoteWatcher = null; // the 3 s poll still mirrors
-                    }
-                }
-            }
-
-            private void StopWatchingRemoteTranscript()
-            {
-                lock (_remoteMirrorLock)
-                {
-                    _remoteWatcher?.Dispose();
-                    _remoteWatcher = null;
-                    _remoteWatchedFile = null;
-                    _remoteMirrorSent = null;
-                }
-            }
-
-            private void MirrorRemoteTranscript(IRemoteSession session)
-            {
-                var sessionId = session.SessionId;
-                if (string.IsNullOrEmpty(sessionId))
-                    return;
-                try
-                {
-                    string? projectDir;
-                    lock (_history)
-                        projectDir = _remoteProjectDir;
-                    if (projectDir == null)
-                        return;
-                    var file = System.IO.Path.Combine(projectDir, sessionId + ".jsonl");
-                    if (!System.IO.File.Exists(file))
-                        return;
-                    lock (_remoteMirrorLock)
-                    {
-                        var stamp = System.IO.File.GetLastWriteTimeUtc(file);
-                        var size = new System.IO.FileInfo(file).Length;
-                        if (stamp <= _remoteMirrorStamp && size == _remoteMirrorSize)
-                            return;
-                        var first = _remoteMirrorStamp == DateTime.MinValue;
-                        _remoteMirrorStamp = stamp;
-                        _remoteMirrorSize = size;
-                        if (first && !_remoteMirrorFromStart)
-                            return; // the panel already shows this state — only mirror what changes from now on
-                        var imported = CliSessionReader.ImportTranscript(file);
-                        if (imported == null)
-                            return;
-                        // Only what changed: the first message that differs from what the page has, and everything
-                        // after it (usually just the newest message, or a tool card whose result arrived). The first
-                        // mirror rebuilds the view — before it the page shows the chat's record, not this import.
-                        var current = imported.Messages.Select(m => m.ToString(Newtonsoft.Json.Formatting.None)).ToList();
-                        var sent = _remoteMirrorSent;
-                        var from = 0;
-                        if (sent != null)
-                        {
-                            while (from < sent.Count && from < current.Count && sent[from] == current[from])
-                                from++;
-                            if (from == sent.Count && from == current.Count)
-                                return; // nothing new (e.g. only metadata lines were written)
-                        }
-                        var changed = new JArray();
-                        for (var i = from; i < imported.Messages.Count; i++)
-                            changed.Add(imported.Messages[i].DeepClone());
-                        Post(new JObject
-                        {
-                            ["type"] = "transcript.mirror",
-                            ["sessionId"] = imported.SessionId,
-                            ["title"] = imported.Title,
-                            ["reset"] = sent == null,
-                            ["from"] = from,
-                            ["messages"] = changed,
-                        });
-                        _remoteMirrorSent = current;
-                    }
-                }
-                catch
-                {
-                    // the mirror is best-effort; the full import still happens when the session ends
-                }
-            }
-
-            /// <summary>
-            /// Ends the interactive remote session (closes the terminal). The launcher's Ended event
-            /// then imports the now-advanced conversation and reloads it (see <see cref="OnRemoteTerminalEnded"/>).
-            /// </summary>
             /// <summary>A running Bash/PowerShell command, tracked for the card's stop button.</summary>
             private sealed class ShellCall
             {
@@ -2232,7 +1609,7 @@ namespace CodeAstrogator.Bridge
             // Last list sent as background.tasks — re-sent after a WebView reload.
             private JArray _backgroundTaskList = new JArray();
 
-            /// <summary>host→web <c>background.tasks</c>: the background tasks still running (the bar above the
+            /// <summary>host→web <c>background.tasks</c>: the background tasks and background agents still running (the lists above the
             /// composer). They outlive their turn — the CLI process stays alive for them.</summary>
             private void PostBackgroundTasks(BackgroundTasksChangedEvent bg)
             {
@@ -2242,7 +1619,8 @@ namespace CodeAstrogator.Bridge
                     list.Add(new JObject
                     {
                         ["id"] = t.TaskId,
-                        ["description"] = string.IsNullOrWhiteSpace(t.Description) ? "Background task" : t.Description,
+                        ["kind"] = t.IsAgent ? "agent" : "task",
+                        ["description"] = !string.IsNullOrWhiteSpace(t.Description) ? t.Description : t.IsAgent ? "Agent" : "Background task",
                     });
                 }
                 // forget shells whose task is gone
@@ -2261,9 +1639,9 @@ namespace CodeAstrogator.Bridge
             }
 
             /// <summary>web→host <c>background.stop { id }</c>: stops one background task — kills just its
-            /// shell when it can be identified (the CLI then reports it and answers with a follow-up turn),
-            /// otherwise ends the process that keeps the tasks alive (all of them stop; the conversation is
-            /// unaffected). While a turn runs, only the single-shell kill is attempted.</summary>
+            /// shell when it can be identified (the CLI then reports it and answers with a follow-up turn), otherwise asks the
+            /// CLI to stop it (agents have no process of their own). Last resort between turns: ends the process that keeps
+            /// the tasks alive (all of them stop; the conversation is unaffected).</summary>
             private void HandleBackgroundStop(string? taskId)
             {
                 var pid = _session.ActiveProcessId;
@@ -2284,6 +1662,8 @@ namespace CodeAstrogator.Bridge
                                 return;
                             }
                         }
+                        if (!string.IsNullOrEmpty(taskId) && _session.TryStopTask(taskId!))
+                            return;
                         if (_session.IsBusy)
                         {
                             PostSystemNote("⚠ Could not find the process of this background task — stop the turn to end it.");
@@ -2304,175 +1684,16 @@ namespace CodeAstrogator.Bridge
                 PostSystemNote("⚠ " + reason);
             }
 
-            private void HandleRemoteStop()
-            {
-                ThreadHelper.ThrowIfNotOnUIThread();
-                if (_remoteStartPending)
-                {
-                    _remoteStartPending = false; // cancelled before it started
-                    PostRemoteTerminalState("stopped");
-                    return;
-                }
-
-                var launcher = _remoteTerminal;
-                if (launcher == null || !launcher.IsActive)
-                {
-                    PostRemoteTerminalState("stopped");
-                    return;
-                }
-                _package.JoinableTaskFactory.RunAsync(async () =>
-                {
-                    try { await launcher.EndAsync(_package.DisposalToken); }
-                    catch { /* Ended still fires; the import/unlock happens there */ }
-                }).Task.Forget();
-            }
-
-            /// <summary>
-            /// Fired (off the UI thread) when the remote terminal/console closes — imports the CLI sessions
-            /// touched since start and loads the most recent one (unlocking the UI first). For a resumed
-            /// session this is the same conversation, now advanced by whatever happened on the phone/web.
-            /// </summary>
-            private void OnRemoteTerminalEnded()
-            {
-                // small slack: the pre-created session file may predate StartedUtc slightly
-                var since = (_remoteTerminal?.StartedUtc ?? DateTime.UtcNow).AddSeconds(-10);
-                StopWatchingRemoteTranscript();
-                _package.JoinableTaskFactory.RunAsync(async () =>
-                {
-                    await _package.JoinableTaskFactory.SwitchToMainThreadAsync();
-                    if (_remotePendingPrompt == null)
-                        return;
-                    _remotePendingPrompt = null; // the page keeps it in the input
-                    PostRemotePrompt("error", "Remote control ended — the waiting prompt was not sent. It is still in the input.");
-                }).Task.Forget();
-
-                _package.JoinableTaskFactory.RunAsync(async () =>
-                {
-                    await _package.JoinableTaskFactory.SwitchToMainThreadAsync();
-                    var cwd = _package.GetSolutionDirectory() ?? ""; // UI-thread-only — capture here
-
-                    await TaskScheduler.Default;
-                    await Task.Delay(500).ConfigureAwait(false); // let the CLI flush its session files
-
-                    var imported = new System.Collections.Generic.List<ImportedCliSession>();
-                    string? discoveryError = null;
-                    try
-                    {
-                        var projectDir = CliSessionReader.GetProjectDirectory(cwd);
-                        if (projectDir != null)
-                        {
-                            foreach (var file in CliSessionReader.FindSessionsSince(projectDir, since))
-                            {
-                                var session = CliSessionReader.ImportTranscript(file);
-                                if (session != null)
-                                    imported.Add(session);
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        discoveryError = ex.Message;
-                    }
-
-                    await _package.JoinableTaskFactory.SwitchToMainThreadAsync();
-
-                    PostRemoteTerminalState("stopped"); // always unlock the UI first
-
-                    if (discoveryError != null)
-                    {
-                        PostNotify("Importing the remote session failed: " + discoveryError);
-                        CheckWorkspaceSwitch();
-                        return;
-                    }
-
-                    if (imported.Count == 0)
-                    {
-                        PostSystemNote("Remote control ended — no changes to import");
-                        CheckWorkspaceSwitch();
-                        return;
-                    }
-
-                    SessionRecord? latest = null;
-                    lock (_history)
-                    {
-                        foreach (var s in imported)
-                        {
-                            var record = _history.Import(s.SessionId, s.Title, s.Messages, s.UpdatedAtUtc, s.ContextTokens);
-                            if (latest == null || record.UpdatedAtUtc > latest.UpdatedAtUtc)
-                                latest = record;
-                        }
-                        SwitchRecord(latest!.Id);
-                    }
-
-                    AttachToRecord(latest!);
-                    _activeFileSessionEnabled = ActiveFileDefaultOn; // per-session override resets to the option default
-                    SendSessionInit();
-                    SendActiveFile();
-                    SendTranscript(latest!);
-                    PostSystemNote(imported.Count == 1
-                        ? "Remote session imported"
-                        : $"Remote control ended — {imported.Count} sessions imported (latest loaded)");
-                    SaveHistory();
-                    CheckWorkspaceSwitch(); // the solution changed while the remote session ran
-                }).Task.Forget();
-            }
-
-            /// <summary>True while an interactive remote-control session is open in the terminal/console.</summary>
-            internal bool RemoteSessionActive => _remoteTerminal?.IsActive == true;
-
-            /// <summary>User-facing status line shown in the (locked) remote panel while a session runs.</summary>
-            private string RemoteRunningMessage(bool resumed = true)
-            {
-                if (_remoteTerminal is BackgroundRemoteSession bg)
-                {
-                    if (bg.Url == null)
-                        return "Connecting to Remote Control…";
-                    return (resumed ? "This chat is live for Remote Control. " : "A new remote session is live. ")
-                        + "Scan the code or open the link in the Claude app / claude.ai/code — what happens there shows "
-                        + "up below. \"End remote session\" returns the chat to this window.";
-                }
-                return (resumed ? "This chat is now live in the terminal. " : "A new remote session is live in the terminal. ")
-                    + "Open the link shown there from the Claude app or claude.ai/code. "
-                    + "When you're done, close the terminal or click \"End remote session\" to return here.";
-            }
-
-            /// <summary>Posts the running session's state: <c>ready</c> + message, and for a background session
-            /// the link (→ QR), busy/idle and whether it can be opened in a terminal. Any thread.</summary>
-            private void PostRemoteSessionState(bool resumed = true)
-            {
-                var session = _remoteTerminal;
-                if (session == null || !session.IsActive)
-                    return;
-                PostRemoteTerminalState("ready", RemoteRunningMessage(resumed), session);
-            }
-
-            private void PostRemoteTerminalState(string state, string? message = null, IRemoteSession? session = null)
-            {
-                var msg = new JObject
-                {
-                    ["type"] = "remote.state",
-                    ["state"] = state,
-                    ["inTerminal"] = session == null || session is RemoteTerminalLauncher,
-                };
-                if (message != null)
-                    msg["message"] = message;
-                if (session != null)
-                {
-                    if (session.Url != null)
-                        msg["url"] = session.Url;
-                    if (session.Activity != null)
-                        msg["activity"] = session.Activity;
-                    msg["canOpenTerminal"] = session.CanOpenTerminal;
-                    // the composer stays usable: prompts go into the background session (RemotePromptSender)
-                    msg["canPrompt"] = session is BackgroundRemoteSession { BackgroundId: not null };
-                }
-                Post(msg);
-            }
-
             private void OnSessionEvent(ClaudeEvent ev)
             {
                 switch (ev)
                 {
+                    // While a prompt is open, a "working" status would make the page expire its card although the CLI
+                    // still waits for the answer (parallel subagents) — so these only report progress without one.
+                    case StatusEvent s when s.Status == "compacting" && !_pendingPermissions.IsEmpty:
+                    case ApiRetryEvent _ when !_pendingPermissions.IsEmpty:
+                        break;
+
                     case FollowUpTurnStartedEvent:
                         // A background task finished and the CLI answers it with a turn of its own (the process
                         // was kept alive for its tasks) — show it like any turn. Its result is flagged followUp, so the
@@ -2482,10 +1703,14 @@ namespace CodeAstrogator.Bridge
                         PostStatus("working");
                         // it may edit files under review — free their read-only buffers (marshals itself)
     #pragma warning disable VSTHRD010
-                        CloseOwnTurnReviews();
+                        _reviews.CloseEditors();
     #pragma warning restore VSTHRD010
                         break;
 
+                    case TaskStopFailedEvent failed:
+                        PostSystemNote("⚠ Could not stop it" + (failed.Error.Length > 0 ? ": " + failed.Error : "."));
+                        RepostBackgroundTasks(); // its stop button works again
+                        break;
                     case BackgroundTasksChangedEvent bg:
                         PostBackgroundTasks(bg);
                         break;
@@ -2691,7 +1916,7 @@ namespace CodeAstrogator.Bridge
                             ["status"] = result.IsError ? "error" : "ok",
                             ["summary"] = result.Summary,
                         });
-                        UpgradePermissionResult(result.ToolUseId, result.IsError); // approved card → applied/failed
+                        UpgradePermissionResult(result.ToolUseId, result.IsError, result.Summary); // approved card → applied/failed
                         RecordToolResult(result.ToolUseId, result.IsError, result.Summary);
                         // A subagent finished (CLI 2.1.287 sends no result event of its own for it any more):
                         // its footer comes from the hand-back's stats — time, tool uses, tokens; no cost.
@@ -2746,6 +1971,8 @@ namespace CodeAstrogator.Bridge
                         _record.UpdatedAtUtc = DateTime.UtcNow;
                         if (turn.NumTurns > 0 && !string.IsNullOrEmpty(turn.SessionId))
                         {
+                            if (!string.Equals(_record.Id, turn.SessionId, StringComparison.OrdinalIgnoreCase))
+                                Post(new JObject { ["type"] = "session.id", ["sessionId"] = turn.SessionId }); // the lists go by it
                             _record.Id = turn.SessionId;
                             _record.HasCliSession = true;
                         }
@@ -2863,17 +2090,9 @@ namespace CodeAstrogator.Bridge
                     await _package.JoinableTaskFactory.SwitchToMainThreadAsync();
                     if (_disposed)
                         return;
-                    if (_remoteStartPending)
-                    {
-                        // still busy (a follow-up turn took the flag)? → HandleRemoteStart keeps it pending
-                        HandleRemoteStart();
-                        return; // a prompt held meanwhile would race the remote session — the remote session wins
-                    }
-                    var msg = _deferredPrompt;
-                    if (msg == null)
-                        return;
-                    _deferredPrompt = null;
-                    HandlePromptSend(msg); // still busy (a follow-up turn took the flag)? → held again until it ends
+                    if (_remote.OnTurnReleased())
+                        return; // its start still waits (a follow-up turn took the flag)
+                    ReleaseHeldPrompt(); // waits for Remote Control if that is starting now
                 }).Task.Forget();
             }
 
@@ -2906,6 +2125,12 @@ namespace CodeAstrogator.Bridge
                 if (!exit.WasCancelled)
                     NotifyToast(TurnToastTag, ToastContent.ForTurnEnd(_turnResultText, error));
                 _turnResultText = null;
+                if (exit.NeverStarted)
+                {
+                    // stopped before Claude got the prompt: the rewind note is still owed, and there is nothing to snapshot
+                    _record.RestoreNote = _record.RestoreNote ?? _launchedRestoreNote;
+                    _checkpointTurn = null;
+                }
                 RefreshUsage(); // the turn just consumed quota — update the meters
                 TakePostTurnCheckpoint(); // "after" snapshot → this turn's diff is pre..post
                 SaveHistory();
@@ -2963,9 +2188,19 @@ namespace CodeAstrogator.Bridge
                     ? summary
                     : summary.Substring(0, RecordedToolOutputMaxChars) + "\n… (truncated)";
 
+            /// <summary>What an approved command printed, for the reopened chat. A successful edit shows its diff and an
+            /// approved plan itself — their success line adds nothing. Call under the _history lock.</summary>
+            private static void RecordPermissionOutput(JObject rec, bool isError, string? output)
+            {
+                if (string.IsNullOrEmpty(output)
+                    || (!isError && (rec["diff"] != null || rec.Value<string>("toolName") is "ExitPlanMode" or "exit_plan_mode")))
+                    return;
+                rec["summary"] = CapRecordedOutput(output!);
+            }
+
             /// <summary>When an approved edit's tool.result arrives, upgrade the persisted card +
             /// live UI status to applied/failed so the outcome is visible (and survives reload).</summary>
-            private void UpgradePermissionResult(string toolUseId, bool isError)
+            private void UpgradePermissionResult(string toolUseId, bool isError, string? output)
             {
                 if (string.IsNullOrEmpty(toolUseId))
                     return;
@@ -2976,10 +2211,11 @@ namespace CodeAstrogator.Bridge
                     {
                         // no approved card (yet): most tools never get one — but if its decision is still
                         // being recorded on another thread, RecordPermissionMessage picks this up
-                        _earlyToolResults[toolUseId] = isError;
+                        _earlyToolResults[toolUseId] = (isError, output);
                         return;
                     }
                     rec["status"] = status;
+                    RecordPermissionOutput(rec, isError, output);
                     _recordedPermissions.Remove(toolUseId);
                 }
                 Post(new JObject { ["type"] = "permission.result", ["requestId"] = toolUseId, ["status"] = status });
@@ -3032,16 +2268,27 @@ namespace CodeAstrogator.Bridge
             /// turn must not end up inside that turn's own "before" state. Best-effort: on failure the turn
             /// just runs without a rewind point for this message.
             /// </summary>
-            private async Task TakePreTurnCheckpointAsync(string cwd, string sessionKey, string turnKey, JObject? message)
+            private async Task TakePreTurnCheckpointAsync(string cwd, string sessionKey, string turnKey, JObject? message,
+                CancellationToken stopped)
             {
                 PostStatus("working", "Creating checkpoint…", GitCheckpointService.IsFirstSnapshot(cwd)
                     ? "Creating the first checkpoint of this workspace — a one-time step that can take a minute in a large project."
                     : null);
-                var info = await _checkpoints.SnapshotAsync(cwd,
-                    GitCheckpointService.BuildRefName(sessionKey, turnKey + "-pre"),
-                    "before turn · " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
-                    CheckpointSnapshotTimeoutMs).ConfigureAwait(false);
-                PostStatus("working");
+                CheckpointInfo? info;
+                try
+                {
+                    info = await _checkpoints.SnapshotAsync(cwd,
+                        GitCheckpointService.BuildRefName(sessionKey, turnKey + "-pre"),
+                        "before turn · " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                        CheckpointSnapshotTimeoutMs).ConfigureAwait(false);
+                }
+                catch
+                {
+                    info = null; // never keep the prompt from running
+                }
+                // Stopped meanwhile: the snapshot finished on its own, long after the UI went back to "ready".
+                if (!stopped.IsCancellationRequested)
+                    PostStatus("working");
                 if (info == null || message == null)
                     return;
 
@@ -3262,7 +2509,7 @@ namespace CodeAstrogator.Bridge
                 var scope = msg.Value<string>("scope") ?? "code";
                 if (string.IsNullOrEmpty(sha))
                     return;
-                if (_session.IsBusy || RemoteSessionActive)
+                if (_session.IsBusy || _remote.IsActive)
                 {
                     PostNotify("Stop the current turn before rewinding.", "warning", 4000);
                     return;
@@ -3284,11 +2531,9 @@ namespace CodeAstrogator.Bridge
                         restoreCode = false;
                 }
 
-                var turnNumber = restoreConversation ? MarkConversationRewound(sha) : 0;
-
                 if (!restoreCode || string.IsNullOrEmpty(cwd))
                 {
-                    FinishCheckpointRestore(sha, scope, new RestoreResult(), turnNumber, restoreConversation);
+                    FinishCheckpointRestore(sha, scope, new RestoreResult(), restoreConversation);
                     return;
                 }
 
@@ -3301,19 +2546,21 @@ namespace CodeAstrogator.Bridge
                     var result = await _checkpoints.RestoreAsync(cwd!, sha, paths, safetyRef).ConfigureAwait(false);
                     await _package.JoinableTaskFactory.SwitchToMainThreadAsync();
                     PostStatus("ready");
-                    FinishCheckpointRestore(sha, scope, result, turnNumber, restoreConversation);
+                    FinishCheckpointRestore(sha, scope, result, restoreConversation);
                 }).Task.Forget();
             }
 
             /// <summary>Reports the outcome, notes it in the transcript and queues the hint for Claude.</summary>
             private void FinishCheckpointRestore(string sha, string scope, RestoreResult result,
-                int turnNumber, bool restoredConversation)
+                bool restoredConversation)
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
                 var ok = result.Error == null;
+                var noteId = "rewind-" + Guid.NewGuid().ToString("n");
                 Post(new JObject
                 {
                     ["type"] = "checkpoint.restored",
+                    ["noteId"] = noteId,
                     ["sha"] = sha,
                     ["scope"] = scope,
                     ["ok"] = ok,
@@ -3329,6 +2576,9 @@ namespace CodeAstrogator.Bridge
                     return;
                 }
 
+                // Only now: a failed rewind must leave the conversation as it is — Claude is not told anything then.
+                var turnNumber = restoredConversation ? MarkConversationRewound(sha, noteId) : 0;
+
                 var shortSha = sha.Length >= 8 ? sha.Substring(0, 8) : sha;
                 var parts = new List<string>();
                 if (scope != "conversation")
@@ -3339,10 +2589,21 @@ namespace CodeAstrogator.Bridge
                 if (restoredConversation)
                     parts.Add("conversation marked as discarded from this point");
                 if (result.Skipped.Count > 0)
-                    parts.Add("skipped " + result.Skipped.Count + " linked/locked file(s)");
+                    parts.Add("skipped " + result.Skipped.Count + " file(s), reasons in the list");
+                if (result.LeftInPlace.Count > 0)
+                    parts.Add("left " + result.LeftInPlace.Count + " file(s) in place that look renamed and edited — delete them yourself if they are not needed");
                 // Expandable note: the summary line is always visible, the file list only when opened.
-                PostRewindNote("Rewound to checkpoint " + shortSha + " — " + string.Join("; ", parts) + ".",
-                    BuildRewindNoteFiles(result));
+                var touched = result.Touched.ToList();
+                var noteBefore = _record.RestoreNote; // an earlier rewind Claude has not heard of yet
+                PostRewindNote(noteId, "Rewound to checkpoint " + shortSha + " — " + string.Join("; ", parts) + ".",
+                    BuildRewindNoteFiles(result),
+                    touched.Count == 0 && turnNumber == 0 ? null : new JObject
+                    {
+                        ["sha"] = touched.Count > 0 ? result.SafetySha : null, // the files as they were before the rewind
+                        ["target"] = sha,
+                        ["paths"] = new JArray(touched.Cast<object>().ToArray()),
+                        ["noteBefore"] = noteBefore,
+                    });
 
                 // What the next prompt tells Claude. Files and conversation are worded separately: the CLI
                 // session still HAS the later turns in its context, so it has to be told to ignore them.
@@ -3355,8 +2616,11 @@ namespace CodeAstrogator.Bridge
                         .Append(" (checkpoint ").Append(shortSha).Append("): ")
                         .Append(FormatPathList(result.Touched, 40));
                     if (result.Skipped.Count > 0)
-                        note.Append(" (").Append(result.Skipped.Count).Append(" linked/locked file(s) were left untouched)");
+                        note.Append(" (not rewound, still in their current state: ").Append(FormatPathList(result.Skipped, 20)).Append(')');
                     note.Append(". Any change made to them after that point is gone. ");
+                    if (result.LeftInPlace.Count > 0)
+                        note.Append("These files look like renamed and edited versions of rewound ones and still exist: ")
+                            .Append(FormatPathList(result.LeftInPlace, 20)).Append(". ");
                 }
                 if (restoredConversation)
                 {
@@ -3368,8 +2632,152 @@ namespace CodeAstrogator.Bridge
                         note.Append("No file changes had to be undone. ");
                 }
                 note.Append("Re-read files before relying on their contents.");
-                _pendingRestoreNote = note.ToString();
+                _record.RestoreNote = string.IsNullOrEmpty(noteBefore) ? note.ToString() : noteBefore + "\n" + note;
                 SaveHistory();
+                PostUndoableRewind();
+            }
+
+            /// <summary>The rewind that can still be undone: the newest one not undone yet, as long as nothing followed
+            /// it. Once Claude has worked on, going back would mix two states.</summary>
+            private JObject? UndoableRewind()
+            {
+                lock (_history)
+                {
+                    for (var i = _record.Messages.Count - 1; i >= 0; i--)
+                    {
+                        var message = _record.Messages[i];
+                        switch (message.Value<string>("role"))
+                        {
+                            case "rewind":
+                                if (message["undo"] is JObject && message.Value<bool?>("undone") != true)
+                                    return message;
+                                continue; // undone, or the note about an undo
+                            case "system":
+                            case "error":
+                                continue;
+                            default:
+                                return null;
+                        }
+                    }
+                    return null;
+                }
+            }
+
+            private void PostUndoableRewind() =>
+                Post(new JObject { ["type"] = "rewind.undoable", ["id"] = UndoableRewind()?.Value<string>("id") });
+
+            /// <summary>web→host rewind.undo { id, force }: brings back what a rewind discarded. Files that changed since
+            /// the rewind are named first (rewind.undoConfirm), force = the user confirmed.</summary>
+            private void HandleRewindUndo(string id, bool force)
+            {
+                ThreadHelper.ThrowIfNotOnUIThread();
+                if (_session.IsBusy || _remote.IsActive)
+                {
+                    PostNotify("Stop the current turn or remote session before undoing the rewind.", "warning", 6000);
+                    if (!_session.IsBusy)
+                        PostUndoableRewind(); // the page disabled the button on the click
+                    return;
+                }
+                var note = UndoableRewind();
+                if (note == null || note.Value<string>("id") != id)
+                {
+                    PostNotify("This rewind can't be undone any more — the conversation has moved on.", "warning", 6000);
+                    PostUndoableRewind();
+                    return;
+                }
+                var undo = (JObject)note["undo"]!;
+                var safetySha = undo.Value<string>("sha");
+                var target = undo.Value<string>("target") ?? "";
+                var paths = (undo["paths"] as JArray ?? new JArray()).Select(p => p.Value<string>() ?? "")
+                    .Where(p => p.Length > 0).ToList();
+                var cwd = _package.GetSolutionDirectory();
+                if (paths.Count == 0 || string.IsNullOrEmpty(safetySha) || string.IsNullOrEmpty(cwd))
+                {
+                    FinishRewindUndo(note, new RestoreResult());
+                    return;
+                }
+
+                PostStatus("working", "Undoing the rewind…");
+                _package.JoinableTaskFactory.RunAsync(async () =>
+                {
+                    await TaskScheduler.Default;
+                    RestoreResult? result = null;
+                    var changed = new List<string>();
+                    if (!(await _checkpoints.FilterExistingAsync(cwd!, new[] { safetySha! }).ConfigureAwait(false)).Contains(safetySha!))
+                    {
+                        result = new RestoreResult { Error = "the saved state has expired" };
+                    }
+                    else
+                    {
+                        if (!force)
+                            changed = (await _checkpoints.DiffAsync(cwd!, target, null, paths).ConfigureAwait(false))
+                                .Select(c => c.Path).ToList();
+                        if (changed.Count == 0)
+                        {
+                            var safetyRef = GitCheckpointService.BuildRefName(
+                                _record.Id, "safety-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmssfff"));
+                            result = await _checkpoints.RestoreAsync(cwd!, safetySha!, paths, safetyRef, exact: true)
+                                .ConfigureAwait(false);
+                        }
+                    }
+                    await _package.JoinableTaskFactory.SwitchToMainThreadAsync();
+                    PostStatus("ready");
+                    if (result == null)
+                        Post(new JObject
+                        {
+                            ["type"] = "rewind.undoConfirm",
+                            ["id"] = id,
+                            ["files"] = new JArray(changed.Cast<object>().ToArray()),
+                        });
+                    else
+                        FinishRewindUndo(note, result);
+                }).Task.Forget();
+            }
+
+            private void FinishRewindUndo(JObject note, RestoreResult result)
+            {
+                ThreadHelper.ThrowIfNotOnUIThread();
+                if (result.Error != null)
+                {
+                    PostNotify("Undoing the rewind failed: " + result.Error, "error");
+                    PostUndoableRewind();
+                    return;
+                }
+                var id = note.Value<string>("id")!;
+                if (!_record.Messages.Contains(note))
+                {
+                    PostNotify("The rewound files are back, but the chat was switched meanwhile — it still shows the rewind.", "warning");
+                    return;
+                }
+                var turns = 0;
+                lock (_history)
+                {
+                    note["undone"] = true;
+                    foreach (var message in _record.Messages.Where(m => m.Value<string>("rewoundBy") == id))
+                    {
+                        message.Remove("rewound");
+                        message.Remove("rewoundBy");
+                        if (message.Value<string>("role") == "user")
+                            turns++;
+                    }
+                }
+                // Claude is told nothing about a rewind that did not happen (an earlier one it still has to hear of stays)
+                _record.RestoreNote = note["undo"]!.Value<string>("noteBefore");
+
+                Post(new JObject { ["type"] = "rewind.undone", ["id"] = id });
+                var parts = new List<string>();
+                var count = result.RestoredCount + result.DeletedCount;
+                if (count > 0)
+                    parts.Add(count + " file(s) back to how they were before it");
+                if (turns > 0)
+                    parts.Add(turns == 1 ? "1 discarded turn is part of the conversation again"
+                        : turns + " discarded turns are part of the conversation again");
+                if (result.Skipped.Count > 0)
+                    parts.Add("skipped " + result.Skipped.Count + " file(s), reasons in the list");
+                PostRewindNote("rewind-" + Guid.NewGuid().ToString("n"), "Rewind undone"
+                    + (parts.Count > 0 ? " — " + string.Join("; ", parts) : "") + ".", BuildRewindNoteFiles(result), null);
+                SaveHistory();
+                PostUndoableRewind();
             }
 
             /// <summary>File rows for the expandable rewind note — same `+n/−m` figures the preview
@@ -3391,15 +2799,30 @@ namespace CodeAstrogator.Bridge
                     });
                 }
                 foreach (var path in result.Skipped)
-                    files.Add(new JObject { ["path"] = path, ["action"] = "skipped" });
+                {
+                    files.Add(new JObject
+                    {
+                        ["path"] = path,
+                        ["action"] = "skipped",
+                        ["reason"] = result.SkipReasons.TryGetValue(path, out var reason) ? reason : null,
+                    });
+                }
+                foreach (var path in result.LeftInPlace)
+                {
+                    files.Add(new JObject
+                    {
+                        ["path"] = path,
+                        ["action"] = "kept",
+                        ["reason"] = "looks renamed and edited after the checkpoint — left in place",
+                    });
+                }
                 return files;
             }
 
             /// <summary>Dim transcript line like a system note, but with a chevron that reveals the list of
             /// files the rewind touched. Persisted as its own message role so it survives a reload.</summary>
-            private void PostRewindNote(string text, JArray files)
+            private void PostRewindNote(string id, string text, JArray files, JObject? undo)
             {
-                var id = "rewind-" + Guid.NewGuid().ToString("n");
                 var message = new JObject
                 {
                     ["role"] = "rewind",
@@ -3408,6 +2831,8 @@ namespace CodeAstrogator.Bridge
                     ["files"] = files,
                     ["ts"] = DateTime.UtcNow.ToString("o"),
                 };
+                if (undo != null)
+                    message["undo"] = undo; // see UndoableRewind
                 RecordMessage(message);
                 Post(new JObject
                 {
@@ -3431,7 +2856,7 @@ namespace CodeAstrogator.Bridge
 
             /// <summary>Flags every message after the checkpoint as rewound (persisted, so the greyed-out
             /// state survives a reload). Returns the 1-based turn number of the target message.</summary>
-            private int MarkConversationRewound(string sha)
+            private int MarkConversationRewound(string sha, string noteId)
             {
                 lock (_history)
                 {
@@ -3453,14 +2878,21 @@ namespace CodeAstrogator.Bridge
                     // From the target INCLUSIVE: the checkpoint is the state before that turn ran, so the
                     // prompt itself is discarded as well (the UI puts it back into the composer).
                     for (var i = start; i < messages.Count; i++)
+                    {
+                        if (messages[i].Value<bool?>("rewound") == true)
+                            continue; // an earlier rewind's — undoing this one must not bring it back
                         messages[i]["rewound"] = true;
+                        messages[i]["rewoundBy"] = noteId;
+                    }
                     return turnNumber;
                 }
             }
 
             // ── host → web senders ────────────────────────────────────────────────
 
-            private void SendSessionInit()
+            /// <param name="transcriptFollows">Only the frame: the chat is in the background, its messages come when it is
+            /// selected.</param>
+            private void SendSessionInit(bool transcriptFollows = false)
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
                 var options = _package.GetOptions();
@@ -3469,7 +2901,8 @@ namespace CodeAstrogator.Bridge
                     ["type"] = "session.init",
                     ["sessionId"] = _record.Id,
                     ["title"] = _record.Title,
-                    ["model"] = _session.Settings.Model ?? options.DefaultModel ?? "",
+                    ["transcriptFollows"] = transcriptFollows,
+                    ["model"] = _session.Settings.Model ?? "",
                     ["effort"] = _session.Settings.Effort,
                     ["planMode"] = _session.Settings.PlanMode,
                     ["ultracode"] = _session.Settings.Ultracode,
@@ -3639,15 +3072,17 @@ namespace CodeAstrogator.Bridge
                     case "session.new":
                         HandleSessionNew();
                         return true;
-                    case "session.load":
-                        HandleSessionLoad(msg.Value<string>("sessionId") ?? "");
+                    case "tab.draft":
+                        HasDraft = msg.Value<bool?>("draft") ?? false;
                         return true;
                     case "session.rename":
                         HandleSessionRename(msg.Value<string>("sessionId"), msg.Value<string>("title") ?? "");
                         return true;
-                    case "session.delete":
-                        HandleSessionDelete(msg.Value<string>("sessionId"));
-                        return true;
+                    case "model.set":
+                    case "effort.set":
+                    case "ultracode.set":
+                    case "permission.set":
+                        return HandleModeChange(msg);
                     case "mode.set": // plan mode is per tab (not a persisted option)
                         _session.Settings.PlanMode = msg.Value<bool?>("planMode") ?? false;
                         return true;
@@ -3655,16 +3090,16 @@ namespace CodeAstrogator.Bridge
                         HandleEditReviewOpen(msg.Value<string>("requestId") ?? "");
                         return true;
                     case "editReview.openTurnFile":
-                        HandleOpenTurnFile(msg.Value<string>("path") ?? "");
+                        _reviews.Open(msg.Value<string>("path") ?? "");
                         return true;
                     case "editReview.finishTurnFile":
-                        HandleFinishTurnFile(msg.Value<string>("path") ?? "");
+                        _reviews.Finish(msg.Value<string>("path") ?? "");
                         return true;
                     case "editReview.keepAll":
-                        HandleKeepAllTurnReviews();
+                        _reviews.KeepAll();
                         return true;
                     case "editReview.discardAll":
-                        HandleDiscardAllTurnReviews();
+                        _reviews.DiscardAll();
                         return true;
                     case "checkpoint.previewRequest":
                         HandleCheckpointPreview(msg.Value<string>("sha") ?? "", msg.Value<string>("scope") ?? "turns");
@@ -3676,6 +3111,9 @@ namespace CodeAstrogator.Bridge
                         lock (_history)
                             _record.PromptSuggestion = null;
                         _host.SaveHistory();
+                        return true;
+                    case "rewind.undo":
+                        HandleRewindUndo(msg.Value<string>("id") ?? "", msg.Value<bool?>("force") == true);
                         return true;
                     case "permission.decision":
                         HandlePermissionDecision(msg);
@@ -3690,16 +3128,16 @@ namespace CodeAstrogator.Bridge
                         HandleSlashRun(msg.Value<string>("command") ?? "", msg.Value<string>("args"));
                         return true;
                     case "remote.start":
-                        HandleRemoteStart();
+                        _remote.Start();
                         return true;
                     case "remote.openTerminal":
-                        _remoteTerminal?.OpenTerminal();
+                        _remote.OpenTerminal();
                         return true;
                     case "remote.stop":
-                        HandleRemoteStop();
+                        _remote.Stop();
                         return true;
                     case "remote.cancelPrompt":
-                        CancelRemotePrompt();
+                        _remote.CancelPrompt();
                         return true;
                     case "activeFile.setEnabled":
                         HandleActiveFileSetEnabled(msg.Value<bool?>("enabled") ?? true);
@@ -3717,21 +3155,22 @@ namespace CodeAstrogator.Bridge
                 ThreadHelper.ThrowIfNotOnUIThread();
                 lock (_history)
                     _record = _history.StartNew();
-                _mayRestoreLast = true; // the new workspace's last chat comes back like on a start
                 _session.ResetSession();
                 _sessionStartAnnounced = false;
-                _remoteAdoptChecked = false;
+                _remote.AllowAdopt();
                 _activeFileSessionEnabled = ActiveFileDefaultOn;
-                if (HasPendingTurnReview())
+                if (_reviews.HasPending)
                 {
-                    CloseOwnTurnReviews();
-                    ResetTurnReviewState();
+                    _reviews.CloseEditors();
+                    _reviews.Clear();
                 }
             }
 
-            /// <summary>Shows the chat with this id (restoring the open tabs on a start / workspace switch). False when it
-            /// is unknown or already open elsewhere. Call before the tab's first <see cref="SendInitialSession"/>.</summary>
-            internal bool OpenChat(string id)
+            /// <summary>Shows the chat with this id. False when it is unknown or already open elsewhere. Call before the tab's
+            /// first <see cref="SendInitialSession"/>.</summary>
+            /// <param name="asItWasLeft">On a start: with the model and permission mode it had. A chat loaded from the history
+            /// runs in the mode chosen last, not in the one it was left in.</param>
+            internal bool OpenChat(string id, bool asItWasLeft)
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
                 SessionRecord? record;
@@ -3743,43 +3182,27 @@ namespace CodeAstrogator.Bridge
                 }
                 if (record == null)
                     return false;
+                if (asItWasLeft)
+                    _mode.Apply(record.Mode);
+                SyncSessionSettingsFromOptions();
+                StampMode();
                 AttachToRecord(record);
-                _mayRestoreLast = false;
                 return true;
-            }
-
-            /// <summary>True when <paramref name="path"/> is in this tab's pending end-of-turn review.</summary>
-            internal bool HasTurnReviewFor(string path)
-            {
-                lock (_turnReviewLock)
-                    return _turnReviews.ContainsKey(path ?? "");
-            }
-
-            /// <summary>Cancels this tab's open in-editor end-of-turn reviews (never another tab's).</summary>
-            private void CloseOwnTurnReviews()
-            {
-                List<string> paths;
-                lock (_turnReviewLock)
-                    paths = _turnReviews.Keys.ToList();
-                if (paths.Count > 0)
-#pragma warning disable VSTHRD010 // thread-safe: marshals to the UI thread itself
-                    _editReview.CloseTurnReviews(paths);
-#pragma warning restore VSTHRD010
             }
 
             /// <summary>True when this tab has the permission/question request with this id open.</summary>
             internal bool HasPendingRequest(string requestId) => _pendingPermissions.ContainsKey(requestId ?? "");
 
-            /// <summary>The tab is closed by the user: like <see cref="Dispose"/>, plus its chat is closed in the
+            /// <summary>The chat leaves the strip: like <see cref="Dispose"/>, plus its chat is closed in the
             /// store (kept in the history when it has messages) and its pending end-of-turn review is dropped
             /// (the edits stay on disk). UI thread.</summary>
             internal void Close()
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
-                if (HasPendingTurnReview())
+                if (_reviews.HasPending)
                 {
-                    CloseOwnTurnReviews();
-                    ResetTurnReviewState();
+                    _reviews.CloseEditors();
+                    _reviews.Clear();
                 }
                 Dispose();
                 lock (_history)
@@ -3791,19 +3214,6 @@ namespace CodeAstrogator.Bridge
             {
                 if (_backgroundTaskList.Count > 0)
                     Post(new JObject { ["type"] = "background.tasks", ["tasks"] = _backgroundTaskList.DeepClone() });
-            }
-
-            /// <summary>On <c>ready</c>: re-announce a remote session that still runs (WebView reload), or look for one
-            /// still running from before a VS restart.</summary>
-            internal void ResumeRemoteOnReady()
-            {
-                ThreadHelper.ThrowIfNotOnUIThread();
-                if (RemoteSessionActive)
-                    PostRemoteSessionState();
-                else if (_remoteStartPending)
-                    PostRemoteTerminalState("pending", RemotePendingMessage);
-                else
-                    TryAdoptRemoteSession();
             }
         }
     }

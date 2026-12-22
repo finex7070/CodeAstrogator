@@ -246,5 +246,32 @@ namespace CodeAstrogator.Tests
             var text = toolResult["result"]!["content"]![0]!.Value<string>("text")!;
             return JObject.Parse(text);
         }
+
+        [Theory]
+        [InlineData("2026-12-22T10:00:00.000Z")]
+        [InlineData("2026-12-22T10:00:00-05:00")]
+        [InlineData("2026-12-22T10:00:00.120Z")]
+        [InlineData("2026-12-22T10:00:00")]
+        [InlineData("/Date(1766397600000)/")]
+        public async Task Dispatch_ToolsCall_DateLikeStrings_ComeBackUnchanged(string text)
+        {
+            JObject? seen = null;
+            var b = new McpPermissionBridge
+            {
+                OnPermissionRequested = (req, ct) =>
+                {
+                    seen = req.Input;
+                    return Task.FromResult(new PermissionDecision { Behavior = "allow" });
+                },
+            };
+            var call = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"permission_prompt\","
+                + "\"arguments\":{\"tool_name\":\"Edit\",\"input\":{\"old_string\":\"" + text + "\"},\"tool_use_id\":\"t1\"}}}";
+            var (_, body, _) = await b.DispatchAsync(call, CancellationToken.None);
+
+            Assert.Equal(text, seen!.Value<string>("old_string")); // what the card shows
+            // what the CLI runs — compared as text, because JObject.Parse here would convert the date itself
+            var inner = JObject.Parse(body!)["result"]!["content"]![0]!.Value<string>("text")!;
+            Assert.Contains("{\"old_string\":\"" + text + "\"}", inner);
+        }
     }
 }

@@ -38,8 +38,8 @@ namespace CodeAstrogator.Core
 
         /// <summary>
         /// Maps a working directory onto the CLI's project folder. Munging: every
-        /// non-alphanumeric character becomes '-' ("C:\Users\Jan\Repo" →
-        /// "C--Users-Jan-Repo"). The drive-letter case varies in the wild, so an
+        /// character except a–z, A–Z and 0–9 becomes '-' ("C:\Users\Me\Repo" →
+        /// "C--Users-Me-Repo"). The drive-letter case varies in the wild, so an
         /// existing directory is matched case-insensitively first.
         /// </summary>
         public static string? GetProjectDirectory(string cwd, string? projectsRoot = null)
@@ -73,7 +73,7 @@ namespace CodeAstrogator.Core
         {
             var sb = new StringBuilder(path.Length);
             foreach (var c in path.TrimEnd('\\', '/'))
-                sb.Append(char.IsLetterOrDigit(c) ? c : '-');
+                sb.Append(c < 128 && char.IsLetterOrDigit(c) ? c : '-'); // "ü" and "日" become "-", too (CLI 2.1.355)
             return sb.ToString();
         }
 
@@ -191,7 +191,7 @@ namespace CodeAstrogator.Core
                 JObject obj;
                 try
                 {
-                    obj = JObject.Parse(line);
+                    obj = NdjsonParser.ParseJson(line); // timestamps and tool inputs stay exactly as written
                 }
                 catch
                 {

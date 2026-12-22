@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using CodeAstrogator.Core;
 using Xunit;
 
@@ -138,6 +139,53 @@ namespace CodeAstrogator.Tests
         {
             // an extension nobody registered resolves to OpenWith.exe — not a real default program
             Assert.False(FileOpenRouter.HasDefaultProgram(".zzq9x"));
+        }
+
+        public static TheoryData<string> EveryTypeThatRuns()
+        {
+            var data = new TheoryData<string>();
+            foreach (var ext in FileOpenRouter.RunnableExtensions.Union(FileOpenRouter.ScriptExtensions, StringComparer.OrdinalIgnoreCase))
+                data.Add(ext);
+            return data;
+        }
+
+        [Theory]
+        [MemberData(nameof(EveryTypeThatRuns))]
+        public void NothingThatRuns_EverGoesToItsDefaultProgram(string ext)
+        {
+            Assert.NotEqual(FileOpenTarget.DefaultProgram, FileOpenRouter.Decide(@"C:\repo\out\file." + ext, Associated));
+            Assert.NotEqual(FileOpenTarget.DefaultProgram, FileOpenRouter.Decide(@"C:\repo\out\file." + ext.ToUpperInvariant() + " ", Associated));
+        }
+
+        [Theory]
+        [InlineData("pyw", FileOpenTarget.VisualStudio)] // was handed to pythonw.exe
+        [InlineData("ahk", FileOpenTarget.VisualStudio)]
+        [InlineData("pyz", FileOpenTarget.Explorer)]
+        [InlineData("pyc", FileOpenTarget.Explorer)]
+        [InlineData("chm", FileOpenTarget.Explorer)]
+        [InlineData("xll", FileOpenTarget.Explorer)]
+        [InlineData("appref-ms", FileOpenTarget.Explorer)]
+        [InlineData("settingcontent-ms", FileOpenTarget.Explorer)]
+        [InlineData("appinstaller", FileOpenTarget.Explorer)]
+        [InlineData("diagcab", FileOpenTarget.Explorer)]
+        public void ScriptsAreEdited_PackedOnesRevealed(string ext, FileOpenTarget expected)
+        {
+            Assert.Equal(expected, FileOpenRouter.Decide(@"C:\repo\out\file." + ext, Associated));
+        }
+
+        [Theory]
+        [InlineData("pdf")]
+        [InlineData("docx")]
+        [InlineData("xlsm")]
+        [InlineData("pptx")]
+        [InlineData("svg")]
+        [InlineData("webp")]
+        [InlineData("mp3")]
+        [InlineData("mkv")]
+        [InlineData("7z")]
+        public void Documents_StillOpenInTheirProgram(string ext)
+        {
+            Assert.Equal(FileOpenTarget.DefaultProgram, FileOpenRouter.Decide(@"C:\repo\out\file." + ext, Associated));
         }
     }
 }

@@ -175,13 +175,12 @@ namespace CodeAstrogator.Core
             Directory.CreateDirectory(_dir);
             var capture = Path.Combine(_dir, "browser-url.txt");
             var script = Path.Combine(_dir, "open-browser.cmd");
-            // cmd: `%*` is the URL (quoted — it contains &); written once, no expansion of its %xx escapes
-            File.WriteAllText(script, "@echo off\r\n>\"" + capture + "\" echo %*\r\n", Encoding.ASCII);
+            // cmd: `%*` is the URL (quoted — it contains &); written once, no expansion of its %xx escapes. The folder
+            // as %~dp0: the user's name in it can have letters this file's encoding doesn't
+            File.WriteAllText(script, "@echo off\r\n>\"%~dp0" + Path.GetFileName(capture) + "\" echo %*\r\n", Encoding.ASCII);
 
             var psi = new ProcessStartInfo
             {
-                FileName = _exe,
-                Arguments = "auth login" + (_console ? " --console" : " --claudeai"),
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
@@ -190,15 +189,17 @@ namespace CodeAstrogator.Core
                 StandardOutputEncoding = Encoding.UTF8,
                 StandardErrorEncoding = Encoding.UTF8,
             };
+            CliStart.Apply(psi, _exe, "auth login" + (_console ? " --console" : " --claudeai"));
             psi.EnvironmentVariables["BROWSER"] = script;
             var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
             process.OutputDataReceived += (_, e) =>
             {
                 if (e.Data == null)
                     return;
+                string output;
                 lock (_stdout)
-                    _stdout.AppendLine(e.Data);
-                var manual = ClaudeAuth.ParseManualUrl(e.Data);
+                    output = _stdout.AppendLine(e.Data).ToString();
+                var manual = ClaudeAuth.ParseManualUrl(output); // all of it: the URL can be on the line after "visit:"
                 if (manual != null && manual != ManualUrl)
                 {
                     ManualUrl = manual;

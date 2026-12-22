@@ -83,8 +83,9 @@ namespace CodeAstrogator.Editor
                 try
                 {
                     int line0 = _adorner.EffectiveAnchor(hunk) - 1;
-                    if (line0 < 0 || line0 >= snapshot.LineCount)
+                    if (line0 < 0)
                         continue;
+                    line0 = Math.Min(line0, snapshot.LineCount - 1); // deleted at the end of the file
                     var point = snapshot.GetLineFromLineNumber(line0).Start;
                     double y = _scrollBar.GetYCoordinateOfBufferPosition(point);
                     var mark = new System.Windows.Shapes.Rectangle

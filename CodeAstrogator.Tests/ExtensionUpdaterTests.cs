@@ -183,6 +183,28 @@ namespace CodeAstrogator.Tests
             Assert.Equal("0.8.3", again.Staged!.Version);
         }
 
+        [Theory]
+        [InlineData("0.8.2", null)]    // back to the installed version
+        [InlineData("0.8.3", "0.8.3")] // back to one that is still an update
+        public async Task WithdrawnRelease_IsNotInstalled(string latest, string? staged)
+        {
+            var broken = await ExtensionUpdater.CheckAndStageAsync("o/r", Id, "0.8.2", force: true, updatesDir: _dir,
+                fetch: _ => Task.FromResult<string?>(ReleaseJson("v0.8.4")), download: DownloadAs(Id, "0.8.4"));
+
+            // GitHub not reachable: nothing is known about it, so it stays
+            var offline = await ExtensionUpdater.CheckAndStageAsync("o/r", Id, "0.8.2", force: true, updatesDir: _dir,
+                fetch: _ => Task.FromResult<string?>(null));
+            Assert.Equal("0.8.4", offline.Staged!.Version);
+            Assert.False(offline.Withdrawn);
+
+            var result = await ExtensionUpdater.CheckAndStageAsync("o/r", Id, "0.8.2", force: true, updatesDir: _dir,
+                fetch: _ => Task.FromResult<string?>(ReleaseJson("v" + latest)), download: DownloadAs(Id, latest));
+            Assert.True(result.Withdrawn);
+            Assert.Equal(staged, result.Staged?.Version);
+            Assert.Equal(staged, ExtensionUpdater.ReadPending(_dir)?.Version);
+            Assert.False(File.Exists(broken.Staged!.VsixPath));
+        }
+
         [Fact]
         public async Task AppliedUpdate_IsAnnouncedOnceAndCleanedUp()
         {

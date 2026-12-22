@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using CodeAstrogator.Core;
 using CodeAstrogator.Services;
 using Newtonsoft.Json.Linq;
 using Xunit;
@@ -62,9 +63,11 @@ namespace CodeAstrogator.Tests
             chat.HasCliSession = true;
             chat.Messages.Add(Msg("user", "Fix the cart"));
             chat.PromptSuggestion = "run the tests again";
+            chat.RestoreNote = "[System] rewound";
             store.Save();
 
             Assert.Equal("run the tests again", SessionHistoryStore.LoadFrom(_path).Find("cli-9")!.PromptSuggestion);
+            Assert.Equal("[System] rewound", SessionHistoryStore.LoadFrom(_path).Find("cli-9")!.RestoreNote);
         }
 
         [Fact]
@@ -131,6 +134,53 @@ namespace CodeAstrogator.Tests
             File.WriteAllText(_path, "{ not valid json !!");
             var store = SessionHistoryStore.LoadFrom(_path);
             Assert.Empty(store.ToSessionList());
+        }
+
+        [Fact]
+        public void CorruptFile_IsKeptAside_BeforeTheNextSaveTakesItsPlace()
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
+            File.WriteAllText(_path, "{ \"sessions\": [ { \"id\": \"a\", \"title\": \"cut o");
+            var store = SessionHistoryStore.LoadFrom(_path);
+            Assert.NotNull(store.TakeLoadProblem());
+            Assert.Null(store.TakeLoadProblem()); // reported once
+            store.StartNew().Messages.Add(Msg("user", "new chat"));
+            store.Save();
+
+            var aside = Assert.Single(Directory.GetFiles(Path.GetDirectoryName(_path)!, Path.GetFileName(_path) + ".corrupt-*"));
+            Assert.Contains("cut o", File.ReadAllText(aside));
+            Assert.Single(SessionHistoryStore.LoadFrom(_path).ToSessionList());
+            File.Delete(aside);
+        }
+
+        [Fact]
+        public void LockedFile_IsNotOverwritten_AndItsChatsComeBack()
+        {
+            var before = SessionHistoryStore.LoadFrom(_path);
+            before.StartNew().Messages.Add(Msg("user", "old chat"));
+            before.Save();
+
+            SessionHistoryStore store;
+            using (new FileStream(_path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                store = SessionHistoryStore.LoadFrom(_path);
+                Assert.Empty(store.ToSessionList());
+                store.StartNew().Messages.Add(Msg("user", "new chat"));
+                store.Save(); // still locked → must not write
+            }
+            store.Save();
+            Assert.Equal(2, store.ToSessionList().Count);
+            Assert.Equal(2, SessionHistoryStore.LoadFrom(_path).ToSessionList().Count);
+        }
+
+        [Fact]
+        public void Save_LeavesNoTempFilesBehind()
+        {
+            var store = SessionHistoryStore.LoadFrom(_path);
+            store.StartNew().Messages.Add(Msg("user", "a"));
+            store.Save();
+            store.Save();
+            Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(_path)!, Path.GetFileName(_path) + ".tmp-*"));
         }
 
         [Fact]
@@ -260,22 +310,6 @@ namespace CodeAstrogator.Tests
         }
 
         [Fact]
-        public void OpenChats_ComeFirstEvenWhenOlder()
-        {
-            var store = SessionHistoryStore.LoadFrom(_path);
-            var old = store.StartNew();
-            old.Messages.Add(Msg("user", "open but old"));
-            old.UpdatedAtUtc = DateTime.UtcNow.AddDays(-2);
-            var recent = store.StartNew();
-            recent.Messages.Add(Msg("user", "closed but recent"));
-            store.Close(recent);
-
-            var list = store.ToSessionList();
-            Assert.Contains("open but old", list[0].Value<string>("preview"));
-            Assert.Contains("closed but recent", list[1].Value<string>("preview"));
-        }
-
-        [Fact]
         public void EmptyChat_IsNeverListedOrSaved_AndDroppedOnClose()
         {
             var store = SessionHistoryStore.LoadFrom(_path);
@@ -334,6 +368,57 @@ namespace CodeAstrogator.Tests
         }
 
         [Fact]
+        public void Mode_ComesBackWithAnOpenTab_ButNotWithAClosedChat()
+        {
+            var store = SessionHistoryStore.LoadFrom(_path);
+            foreach (var id in new[] { "open", "closed" })
+            {
+                var chat = store.StartNew();
+                chat.Id = id;
+                chat.Messages.Add(Msg("user", "hi"));
+                chat.Mode = new ChatModeSettings { Model = "claude-x", PermissionMode = "bypass" }.ToJson();
+            }
+            store.Close(store.Find("closed")!);
+            store.Save();
+
+            var reloaded = SessionHistoryStore.LoadFrom(_path);
+            Assert.Null(reloaded.Find("closed")!.Mode); // an old chat must not silently return in Bypass
+            var mode = new ChatModeSettings();
+            mode.Apply(reloaded.Find("open")!.Mode);
+            Assert.Equal(("claude-x", "bypass", "high"), (mode.Model, mode.PermissionMode, mode.Effort));
+        }
+
+        [Fact]
+        public void Mode_IgnoresUnknownValues()
+        {
+            var mode = new ChatModeSettings { Effort = "low" };
+            mode.Apply(new JObject { ["effort"] = "turbo", ["permissionMode"] = 3, ["ultracode"] = "yes", ["model"] = null });
+            mode.Apply(null);
+            Assert.Equal(("", "low", false, "ask"), (mode.Model, mode.Effort, mode.Ultracode, mode.PermissionMode));
+        }
+
+        [Fact]
+        public void Search_FindsChatsByWhatWasWritten()
+        {
+            var store = SessionHistoryStore.LoadFrom(_path);
+            var a = store.StartNew();
+            a.Id = "a";
+            a.Messages.Add(Msg("user", "Where is the\ncheckout total computed, and why is it rounded twice before the tax gets added to it?"));
+            a.Messages.Add(Msg("assistant", "In OrderService."));
+            var b = store.StartNew();
+            b.Id = "b";
+            b.Messages.Add(Msg("system", "checkout"));
+
+            var hit = Assert.Single(store.Search("CHECKOUT total"));
+            Assert.Equal("a", hit.Id);
+            Assert.StartsWith("Where is the checkout total computed", hit.Snippet);
+            Assert.EndsWith("…", hit.Snippet);
+            Assert.Equal("In OrderService.", Assert.Single(store.Search("orderservice")).Snippet);
+            Assert.Empty(store.Search("x"));
+            Assert.Empty(store.Search(" "));
+        }
+
+        [Fact]
         public void FileFromBeforeTabs_HasNoSavedTabs()
         {
             Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
@@ -344,14 +429,10 @@ namespace CodeAstrogator.Tests
         }
 
         [Fact]
-        public void Save_CapKeepsOpenChats()
+        public void Save_KeepsEveryChat()
         {
             var store = SessionHistoryStore.LoadFrom(_path);
-            var open = store.StartNew();
-            open.Id = "open-old";
-            open.Messages.Add(Msg("user", "oldest but open"));
-            open.UpdatedAtUtc = DateTime.UtcNow.AddDays(-5);
-            for (var i = 0; i < 60; i++)
+            for (var i = 0; i < 70; i++)
             {
                 var r = store.StartNew();
                 r.Messages.Add(Msg("user", "chat " + i));
@@ -359,34 +440,7 @@ namespace CodeAstrogator.Tests
             }
             store.Save();
 
-            Assert.NotNull(SessionHistoryStore.LoadFrom(_path).Find("open-old"));
-        }
-
-        [Fact]
-        public void LoadFrom_WithRetention_DropsSessionsOlderThanCutoff()
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-            var recent = DateTime.UtcNow.AddDays(-3).ToString("o");
-            var old = DateTime.UtcNow.AddDays(-40).ToString("o");
-            var root = new JObject
-            {
-                ["sessions"] = new JArray
-                {
-                    new JObject { ["id"] = "fresh", ["title"] = "Fresh", ["updatedAt"] = recent,
-                        ["messages"] = new JArray { Msg("user", "recent") } },
-                    new JObject { ["id"] = "stale", ["title"] = "Stale", ["updatedAt"] = old,
-                        ["messages"] = new JArray { Msg("user", "ancient") } },
-                },
-            };
-            File.WriteAllText(_path, root.ToString());
-
-            // retentionDays = 0 → keep everything
-            Assert.Equal(2, SessionHistoryStore.LoadFrom(_path, 0).ToSessionList().Count);
-
-            // retentionDays = 30 → the 40-day-old session is dropped
-            var pruned = SessionHistoryStore.LoadFrom(_path, 30);
-            var entry = Assert.Single(pruned.ToSessionList());
-            Assert.Equal("fresh", entry.Value<string>("id"));
+            Assert.Equal(70, SessionHistoryStore.LoadFrom(_path).ToSessionList().Count); // 50 before 2.0.0
         }
 
         [Fact]

@@ -31,6 +31,11 @@ namespace CodeAstrogator.Core.EditReview
 
         public HunkState State { get; set; } = HunkState.Pending;
 
+        /// <summary>Applied review: the last lines of a file without a final line break were deleted, so the line this
+        /// hunk sat before is gone — it is shown below the file's last line instead (it used to have no buttons at all,
+        /// and the review could never be finished).</summary>
+        public bool IsPastEnd(int bufferLineCount) => AddedLines.Count == 0 && AppliedAnchorLine > bufferLineCount;
+
         public ReviewHunk(int index, int unitIndex, int anchorLine, int appliedAnchorLine,
             IReadOnlyList<string> deletedLines, IReadOnlyList<string> addedLines)
         {
@@ -247,12 +252,20 @@ namespace CodeAstrogator.Core.EditReview
         private static string ReconstructUnit(Unit unit)
         {
             var outLines = new List<string>();
+            var last = unit.Segments.Count - 1;
+            // Lines carry their "\r", and the last line of a text has none. Undoing an addition or deletion at the end changes
+            // which line is the last one, so the line above it comes from the original, too.
+            var endUndone = last > 0 && unit.Segments[last].Kind == SegmentKind.Changed
+                && unit.SegmentHunks[last]?.State != HunkState.Accepted
+                && (unit.Segments[last].OldLines.Count == 0 || unit.Segments[last].NewLines.Count == 0);
             for (int i = 0; i < unit.Segments.Count; i++)
             {
                 var seg = unit.Segments[i];
                 if (seg.Kind == SegmentKind.Unchanged)
                 {
                     outLines.AddRange(seg.NewLines);
+                    if (endUndone && i == last - 1)
+                        outLines[outLines.Count - 1] = seg.OldLines[seg.OldLines.Count - 1];
                 }
                 else
                 {

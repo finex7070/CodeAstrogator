@@ -36,7 +36,7 @@ namespace CodeAstrogator.Core
             using var console = new PseudoConsole();
             try
             {
-                console.Start(ClaudeCliProcessHost.Quote(exe) + " attach " + ClaudeCliProcessHost.Quote(backgroundId),
+                console.Start(CliStart.CommandLine(exe, "attach " + ClaudeCliProcessHost.Quote(backgroundId)),
                     workingDirectory);
             }
             catch (Exception ex)

@@ -10,13 +10,8 @@
   // State (single in-memory object — §10)
   // -------------------------------------------------------------------------
   const state = {
-    model: "claude-opus-4-8",
-    effort: "high", // host default (Tools → Options → Default effort)
-    ultracode: false,
+    // model, effort, ultracode, permissionMode: per tab (TAB_STATE_KEYS)
     verbosity: "normal", // compact | normal | detailed
-    workspaceFiles: null, // [{path, isDir}] from files.list (lazy)
-    filesRequested: false,
-    permissionMode: "ask",
     autoAcceptCommands: false, // in acceptEdits mode, also auto-approve Bash/PowerShell/MCP
     reviewEditsInEditor: false, // review file edits inline in the code editor (per-hunk) instead of the chat diff card
     reviewEditsAtTurnEnd: false, // Auto-accept: collect all edits, review the changed files at the end of the turn
@@ -93,6 +88,8 @@
   const transcript = $("transcript");
   const firstTranscriptInner = $("transcript-inner"); // becomes the first tab's container
   const jumpPill = $("jump-pill");
+  // Find in chat (Ctrl+F, see "Find in chat"): matches = Ranges in the active tab's transcript
+  const find = { open: false, matches: [], at: -1, timer: null };
   const composer = $("composer");
   const input = $("input");
   const defaultPlaceholder = input.placeholder;
@@ -106,6 +103,7 @@
   const sendBtn = $("btn-send");
   const queueHint = $("queue-hint");
   const QUEUE_HINT_TEXT = queueHint.textContent; // the local queue's hint (the remote prompt reuses the element)
+  const QUEUE_HINT_TITLE = queueHint.title;
   const activeFileChip = $("active-file");
   const activeFileName = $("active-file-name");
   const activeFileLines = $("active-file-lines");
@@ -126,7 +124,6 @@
   const planBadge = $("plan-badge");
   const planLabel = $("plan-label");
   const overlayLayer = $("overlay-layer");
-  const btnRemote = $("btn-remote");
   const remotePanel = $("remote-panel");
   const remoteStatus = $("remote-status");
   const btnRemoteEnd = $("btn-remote-end");
@@ -164,6 +161,10 @@
       sessionId: null,
       title: "Untitled",
       planMode: false,
+      model: activeTab ? activeTab.model : "claude-opus-4-8", // until the tab's session.init
+      effort: activeTab ? activeTab.effort : "high",
+      ultracode: activeTab ? activeTab.ultracode : false,
+      permissionMode: activeTab ? activeTab.permissionMode : "ask",
       activeThinking: null,
       turnReview: { files: [] },   // pending post-turn changed-files review (blocks the next prompt until cleared)
       runningAgents: [],           // Task subagents currently running: [{id, label}] → live spinner list
@@ -175,6 +176,7 @@
       remoteActive: false,         // remote-control mode locks composer + transcript
       messages: [],                // rendered message records
       attachments: [],             // {id, name}
+      rewoundPrompt: "",           // the prompt a conversation rewind put back into the composer
       queued: false,               // the composer's prompt is queued: sent by itself when the running turn ends
       activeAssistant: null,       // {id, textNode, accText, el}
       pendingPermissions: new Set(), // requestIds of open permission/question cards (parallel tool use)
@@ -183,6 +185,7 @@
       expiredCheckpoints: new Set(), // shas the host reported as pruned → button greyed out
       // ↓ formerly module-level variables
       promptSuggestion: "",        // CLI-predicted next prompt (prompt.suggestion), "" = none
+      slashCommand: "",            // slash command runSlash put into the composer during a turn (see composerSlash)
       stopRequested: false,        // the user pressed Stop in this turn → a queued prompt is NOT sent at its end
       // tool_use id → task, so a TaskCreate's result can reconcile the provisional id with the real one.
       taskByCreateToolId: Object.create(null),
@@ -201,13 +204,15 @@
       // The footer a follow-up turn (background task reaction) folds into — see turnResult; reset with the transcript.
       footerChain: null,
       lastUserRow: null,           // most recently rendered user bubble — receives checkpoint.created
-      workingEl: null,             // the working indicator (rocket) while a turn runs
-      workingPhraseIdx: -1,
       backgroundTasks: [],         // the background-task bar's rows (background.tasks)
+      atBottom: true,              // the view follows the conversation (see isNearBottom); false once scrolled up
       // ↓ view state kept while the tab is in the background
-      atBottom: true,              // the transcript was scrolled to the bottom when the tab was left
       scrollTop: 0,
       composer: null,              // saved composer contents {text, selStart, selEnd} while not active
+      // ↓ the header strip
+      fits: true,                  // there is room for it (fitStrip); else it shows in the history panel
+      draftSent: false,            // what the host knows about unsent text / attachments (tab.draft)
+      hasWorked: false,            // a turn ran here since the panel opened
     };
     tabs.push(tab);
     if (jumpPillRo) jumpPillRo.observe(inner);
@@ -230,7 +235,7 @@
     try { return fn(); } finally { T = prevWasActive ? activeTab : prev; }
   }
 
-  const TAB_STATE_KEYS = ["sessionId", "title", "planMode", "activeThinking", "turnReview", "runningAgents", "tokens",
+  const TAB_STATE_KEYS = ["sessionId", "title", "planMode", "model", "effort", "ultracode", "permissionMode", "activeThinking", "turnReview", "runningAgents", "tokens",
     "contextTokens", "contextWindow", "contextUsage", "status", "remoteActive", "messages", "attachments", "queued",
     "activeAssistant", "pendingPermissions", "tasks", "tasksDismissed", "expiredCheckpoints"];
   TAB_STATE_KEYS.forEach((k) => Object.defineProperty(state, k, {
@@ -461,7 +466,7 @@
     if (content) {
       // content is Markdown (so links work); reuse the transcript renderer. Links keep
       // target="_blank" via renderInline → opened in the system browser by the host.
-      noticeText.appendChild(renderMarkdown(content));
+      noticeText.appendChild(renderMarkdown(content, { refs: false }));
     }
     noticeBanner.hidden = false;
     return true;
@@ -516,7 +521,12 @@
   // ── auto-update: a downloaded, verified update waits for Visual Studio to close ──
   // Replaces the plain "Update available" banner (the host only stages with auto-update on).
   function updateStaged(m) {
-    if (!updateBanner || !updateText || !m || !m.version) return;
+    if (!updateBanner || !updateText || !m) return;
+    if (!m.version) { // the release was withdrawn → nothing gets installed any more
+      if (stagedUpdateVersion) updateBanner.hidden = true;
+      stagedUpdateVersion = "";
+      return;
+    }
     stagedUpdateVersion = m.version;
     updateText.innerHTML = "";
     const strong = document.createElement("strong");
@@ -695,7 +705,7 @@
     const body = el("div", "whatsnew-body md");
     m.entries.forEach((e) => {
       body.appendChild(el("div", "whatsnew-version", e.version + (e.date ? " · " + e.date : "")));
-      body.appendChild(renderChangelog(e.markdown || ""));
+      body.appendChild(renderMarkdown(e.markdown || "", { refs: false }));
     });
     modal.appendChild(body);
     const actions = el("div", "modal-actions");
@@ -712,45 +722,6 @@
     openModalEl = backdrop;
     close.focus();
     post("whatsnew.seen", { version: m.version }); // shown = seen; it does not come back on the next start
-  }
-
-  /** CHANGELOG.md's subset — "### " headings, "- " items with "  - " sub-items, indented continuation lines,
-      paragraphs — which the chat renderer flattens. Inline formatting via renderInline (escapes the text). */
-  function renderChangelog(md) {
-    const frag = document.createDocumentFragment();
-    let list = null, sub = null, lastItem = null, para = null;
-    const html = (node, text) => { node.innerHTML = (node.innerHTML ? node.innerHTML + " " : "") + renderInline(text); };
-    const endBlocks = () => { list = null; sub = null; lastItem = null; para = null; };
-    String(md || "").split(/\r?\n/).forEach((line) => {
-      const h = /^###\s+(.*)$/.exec(line);
-      const item = /^(\s*)[-*]\s+(.*)$/.exec(line);
-      if (h) { endBlocks(); frag.appendChild(el("h3", null, h[1])); return; }
-      if (!line.trim()) { para = null; return; }
-      if (item) {
-        para = null;
-        const li = document.createElement("li");
-        html(li, item[2]);
-        if (item[1].length >= 2 && lastItem) {
-          if (!sub) { sub = document.createElement("ul"); lastItem.appendChild(sub); }
-          sub.appendChild(li);
-        } else {
-          if (!list) { list = document.createElement("ul"); frag.appendChild(list); }
-          sub = null;
-          list.appendChild(li);
-          lastItem = li;
-        }
-        return;
-      }
-      if (/^\s{2,}\S/.test(line) && lastItem && list) {
-        // an indented line after the items: continues the item, or a new paragraph inside it after a blank
-        if (para === null && sub) { para = document.createElement("p"); lastItem.appendChild(para); html(para, line.trim()); return; }
-        html(sub ? sub.lastChild : lastItem, line.trim());
-        return;
-      }
-      if (!para) { endBlocks(); para = document.createElement("p"); frag.appendChild(para); }
-      html(para, line.trim());
-    });
-    return frag;
   }
 
   // A labelled checkbox row for the consent popup; returns { row, input }.
@@ -824,9 +795,11 @@
       case "auth.login": return onAuthLogin(m);
       case "auth.required": return onAuthRequired(m);
       case "session.init": return applySessionInit(m);
+      case "session.id": state.sessionId = m.sessionId; return renderTabStrip(); // a new chat got its CLI session
       case "session.title": state.title = m.title || state.title; return updateTitle();
       case "tabs.state": return applyTabsState(m);
-      case "session.list": return inTab(activeTab, () => renderHistoryList(m.sessions || [])); // the panel is the active tab's
+      case "session.list": return onChatList("history", m.sessions || [], m.archived || 0);
+      case "archive.list": return onChatList("archive", m.sessions || [], 0);
       case "transcript.load": return loadTranscript(m);
       case "transcript.mirror": return applyTranscriptMirror(m);
       case "remote.prompt": return onRemotePrompt(m);
@@ -863,7 +836,10 @@
       case "composer.focus": return focusComposer();
       case "autocompact.state": return applyAutoCompactState(m);
       case "attachment.preview": return onAttachmentPreview(m);
-      case "files.list": return onFilesList(m.files || []);
+      case "files.matches": return onFileMatches(m);
+      case "session.matches": return onChatMatches("history", m);
+      case "archive.matches": return onChatMatches("archive", m);
+      case "files.resolved": return onFilesResolved(m);
       case "slash.commands": return onSlashCommands(m.commands || []);
       case "remote.state": return applyRemoteState(m);
       case "activeFile": return applyActiveFile(m);
@@ -878,7 +854,15 @@
       case "checkpoint.expired": return checkpointExpired(m.shas || []);
       case "checkpoint.preview": return checkpointPreview(m);
       case "checkpoint.restored": return checkpointRestored(m);
-      case "rewind.note": return appendNode(buildRewindNote(m.text || "", m.files || []));
+      case "rewind.note": return appendNode(buildRewindNote(m));
+      case "patterns.checked": {
+        const pop = document.querySelector(".approve-pop");
+        if (pop) pop.dispatchEvent(new CustomEvent("patternschecked", { detail: m.warnings || [] }));
+        return;
+      }
+      case "rewind.undoable": return applyUndoableRewind(m.id);
+      case "rewind.undoConfirm": return confirmRewindUndo(m.id, m.files || []);
+      case "rewind.undone": return rewindUndone(m.id);
       case "error": return errorMessage(m.message);
       case "notify": return showNotify(m);
       case "whatsnew.show": return onWhatsNew(m);
@@ -892,11 +876,6 @@
       case "manage.actionResult":
         return onManageMessage(m);
     }
-  }
-
-  function onFilesList(files) {
-    state.workspaceFiles = files;
-    maybeOpenAtAutocomplete(); // re-evaluate a pending "@…" fragment
   }
 
   /** CLI-reported slash commands (bare names) replace the static fallback list.
@@ -1001,7 +980,7 @@
       dark: { kw: "#859900", str: "#2aa198", num: "#d33682", com: "#586e75", fn: "#268bd2" },
       light: { kw: "#859900", str: "#2aa198", num: "#d33682", com: "#93a1a1", fn: "#268bd2" } },
   };
-  state.appearance = { syntaxTheme: "default", userColor: "", bubbleIntensity: "normal", colorBlindDiffs: false, showTimestamps: false };
+  state.appearance = { syntaxTheme: "default", userColor: "", bubbleIntensity: "normal", colorBlindDiffs: false, showTimestamps: false, showStage: true };
 
   function applyAppearance(m) {
     state.appearance = {
@@ -1010,9 +989,11 @@
       bubbleIntensity: m.bubbleIntensity || "normal",
       colorBlindDiffs: !!m.colorBlindDiffs,
       showTimestamps: !!m.showTimestamps,
+      showStage: m.showStage !== false,
     };
     const cl = document.documentElement.classList;
     cl.toggle("diffs-cb", state.appearance.colorBlindDiffs);
+    stage.show(state.appearance.showStage);
     cl.toggle("show-timestamps", state.appearance.showTimestamps); // the .msg-time labels (settings window)
     ["off", "subtle", "strong"].forEach((b) => cl.toggle("bubbles-" + b, state.appearance.bubbleIntensity === b));
     applyThemeDependentColors();
@@ -1117,7 +1098,8 @@
     T.inner.innerHTML = "";
     T.curTurnDivider = null; T.curTurnFooter = null; T.footerChain = null; // transcript cleared → drop stale turn-footer refs
     clearRunningAgents(); // transcript cleared → drop any running-agents list
-    renderEmptyOrSignin();
+    if (m.transcriptFollows) T.inner.appendChild(el("div", "transcript-follows", "Loading the chat…")); // comes when it is selected
+    else renderEmptyOrSignin();
     updateTitle();
     updateModelModeLabel();
     updateStatusbar();
@@ -1186,9 +1168,6 @@
       for (let i = T.mirrorNodes.length - 1; i >= from; i--) T.mirrorNodes[i].forEach((n) => n.remove());
       T.mirrorNodes.length = from;
     }
-    // the working rocket stays last (it is not part of the transcript)
-    const rocket = T.workingEl && T.workingEl.parentNode === T.inner ? T.workingEl : null;
-    if (rocket) rocket.remove();
     msgs.forEach((msg) => {
       const before = T.inner.lastChild;
       renderHistoricMessage(msg);
@@ -1196,7 +1175,6 @@
       for (let n = before ? before.nextSibling : T.inner.firstChild; n; n = n.nextSibling) nodes.push(n);
       T.mirrorNodes.push(nodes);
     });
-    if (rocket) T.inner.appendChild(rocket);
     if (!T.inner.firstChild) renderEmptyOrSignin();
     if (atBottom) scrollToBottom(true);
     else updateJumpPill();
@@ -1281,10 +1259,10 @@
     modal.appendChild(el("div", "modal-title", "Rewind to this point"));
     const body = el("div", "modal-body", "Checking what changed since this message…");
     modal.appendChild(body);
-    if (tabs.length > 1) {
-      // the checkpoints cover the whole workspace — the other tabs' edits are in them too
+    if (tabs.some((x) => x !== activeTab && x.hasWorked)) {
+      // the checkpoints cover the whole workspace — the other chats' edits are in them too
       modal.appendChild(el("div", "cp-tabs-hint",
-        "Other chat tabs work in this workspace too — rewinding files can also undo changes made there."));
+        "Other chats have worked in this workspace, too — rewinding files can also undo changes made there."));
     }
     const list = el("div", "cp-files");
     modal.appendChild(list);
@@ -1299,7 +1277,7 @@
 
     cpPreview = {
       sha: sha, scope: "turns", row: row, backdrop: backdrop,
-      bodyEl: body, listEl: list, actionsEl: actions, files: [], selected: null,
+      bodyEl: body, listEl: list, actionsEl: actions, files: [], selected: null, loading: true,
     };
     post("checkpoint.previewRequest", { sha: sha, scope: "turns" });
   }
@@ -1307,8 +1285,9 @@
   function checkpointPreview(m) {
     if (!cpPreview || cpPreview.sha !== m.sha) return;
     if (!cpPreview.backdrop.parentNode) { cpPreview = null; return; } // dialog was closed meanwhile
+    if (m.scope && m.scope !== cpPreview.scope) return; // answer to the scope that was shown before the switch
     cpPreview.files = m.files || [];
-    cpPreview.scope = m.scope === "all" ? "all" : "turns";
+    cpPreview.loading = false;
     cpPreview.selected = new Set(); // nothing preselected — "Rewind all" doesn't need the ticks
     renderRewindModal(m);
   }
@@ -1372,6 +1351,11 @@
     scopeInput.checked = showingAll;
     scopeInput.addEventListener("change", () => {
       p.scope = scopeInput.checked ? "all" : "turns";
+      // the old scope's list is gone until the new one arrives — nothing to rewind in between
+      p.files = [];
+      p.selected = new Set();
+      p.loading = true;
+      updateRewindActions();
       p.bodyEl.textContent = "Checking…";
       p.listEl.innerHTML = "";
       post("checkpoint.previewRequest", { sha: p.sha, scope: p.scope });
@@ -1397,6 +1381,7 @@
       ? "Rewind the conversation to this message (there are no file changes to undo)."
       : "Restore every file listed above and rewind the conversation to this message.";
     allBtn.addEventListener("click", () => sendRewind("both"));
+    p.allButton = allBtn;
     p.actionsEl.appendChild(allBtn);
     allBtn.focus();
   }
@@ -1405,8 +1390,9 @@
   function updateRewindActions() {
     const p = cpPreview;
     if (!p || !p.selectedButton) return;
+    if (p.allButton) p.allButton.disabled = p.loading;
     const none = !p.selected || p.selected.size === 0;
-    p.selectedButton.disabled = none;
+    p.selectedButton.disabled = none; // (also while loading — nothing is ticked then)
     p.selectedButton.title = none
       ? (p.files.length === 0 ? "There are no file changes to undo." : "Tick at least one file.")
       : "Restore only the ticked files. The conversation stays exactly as it is.";
@@ -1419,7 +1405,7 @@
    */
   function sendRewind(mode) {
     const p = cpPreview;
-    if (!p) return;
+    if (!p || p.loading) return;
     const paths = mode === "both"
       ? p.files.map((f) => f.path)
       : (p.selected ? Array.from(p.selected) : []);
@@ -1435,7 +1421,7 @@
 
   function checkpointRestored(m) {
     if (!m.ok) return; // the host already showed the failure as a banner
-    if (m.scope === "both" || m.scope === "conversation") applyConversationRewind(m.sha);
+    if (m.scope === "both" || m.scope === "conversation") applyConversationRewind(m.sha, m.noteId);
   }
 
   /**
@@ -1443,7 +1429,7 @@
    * The checkpoint on a message is the state BEFORE that turn ran, so the message itself counts as
    * discarded too — that is why its prompt goes back into the composer to be re-sent.
    */
-  function applyConversationRewind(sha) {
+  function applyConversationRewind(sha, noteId) {
     // Flatten any existing collapse first, so rewinding to a message inside one behaves the same as
     // rewinding to a top-level one; the runs are re-wrapped with the next prompt.
     unwrapRewoundGroups();
@@ -1452,14 +1438,18 @@
     let seen = false;
     Array.prototype.forEach.call(T.inner.children, (node) => {
       if (node === target) seen = true;
-      if (seen && node !== T.workingEl) node.classList.add("rewound");
+      if (!seen || node.classList.contains("rewound")) return;
+      node.classList.add("rewound");
+      if (noteId) node.dataset.rewoundBy = noteId; // what an undo brings back
     });
     if (!target.previousSibling || !target.previousSibling.classList
       || !target.previousSibling.classList.contains("cp-rewind-marker")) {
       const marker = el("div", "cp-rewind-marker", "Rewound to here — the turns below are discarded");
+      if (noteId) marker.dataset.rewoundBy = noteId;
       T.inner.insertBefore(marker, target);
     }
     const prompt = target.dataset.prompt || "";
+    T.rewoundPrompt = prompt;
     if (prompt && !isActiveTab()) {
       // the user switched tabs meanwhile — the prompt waits in that tab's composer
       T.composer = { text: prompt, selStart: prompt.length, selEnd: prompt.length };
@@ -1536,8 +1526,11 @@
    * The "Rewound to checkpoint …" line in the transcript. Reads like a system note, but a chevron
    * reveals which files the rewind touched — with the same `+n/−m` figures the dialog showed.
    */
-  function buildRewindNote(text, files) {
+  function buildRewindNote(m) {
+    const files = m.files || [];
+    const text = (m.text || "") + (m.undone ? " (undone)" : "");
     const wrap = el("div", "sys-note rewind-note collapsed");
+    if (m.id) wrap.dataset.noteId = m.id;
     if (!files.length) {
       wrap.appendChild(el("span", "rewind-note-text", text));
       return wrap;
@@ -1555,9 +1548,11 @@
       const nameEl = el("span", "cp-file-name", f.path);
       nameEl.title = f.path;
       row.appendChild(nameEl);
-      row.appendChild(el("span", "cp-file-status",
-        f.action === "skipped" ? "skipped" : f.action === "deleted" ? "removed" : "restored"));
-      if (f.action !== "skipped") {
+      const untouched = f.action === "skipped" || f.action === "kept";
+      const statusEl = el("span", "cp-file-status", untouched ? f.action : f.action === "deleted" ? "removed" : "restored");
+      if (f.reason) { statusEl.title = f.reason; nameEl.title = f.path + "\n" + f.reason; }
+      row.appendChild(statusEl);
+      if (!untouched) {
         if (f.binary) {
           row.appendChild(el("span", "cp-file-bin", "binary"));
         } else {
@@ -1571,6 +1566,55 @@
     });
     wrap.appendChild(list);
     return wrap;
+  }
+
+  /** "Undo rewind" sits on the one rewind that can still be undone — the host decides (null = none any more). */
+  function applyUndoableRewind(id) {
+    Array.prototype.forEach.call(T.inner.querySelectorAll(".rewind-undo"), (b) => b.remove());
+    const note = id && T.inner.querySelector('.rewind-note[data-note-id="' + cssEscape(id) + '"]');
+    if (!note) return;
+    const btn = el("button", "rewind-undo", "Undo rewind");
+    btn.type = "button";
+    btn.title = "Bring back the files and turns this rewind discarded — possible until the next prompt";
+    btn.addEventListener("click", () => { btn.disabled = true; post("rewind.undo", { id }); });
+    note.insertBefore(btn, note.querySelector(".rewind-note-files"));
+  }
+
+  function confirmRewindUndo(id, files) {
+    const btn = T.inner.querySelector(".rewind-undo");
+    if (btn) btn.disabled = false;
+    const tab = T.id;
+    const shown = files.slice(0, 10).join("\n") + (files.length > 10 ? "\n… and " + (files.length - 10) + " more" : "");
+    openConfirmModal({
+      title: "Undo rewind",
+      message: (files.length === 1 ? "This file was" : "These files were") + " changed after the rewind. Undoing it overwrites "
+        + "those changes:\n\n" + shown,
+      confirmLabel: "Overwrite and undo",
+      danger: true,
+      onConfirm: () => post("rewind.undo", { id, force: true, tab }),
+    });
+  }
+
+  function rewindUndone(id) {
+    unwrapRewoundGroups();
+    Array.prototype.forEach.call(T.inner.querySelectorAll('[data-rewound-by="' + cssEscape(id) + '"]'), (node) => {
+      if (node.classList.contains("cp-rewind-marker")) { node.remove(); return; }
+      node.classList.remove("rewound");
+      delete node.dataset.rewoundBy;
+    });
+    const text = T.inner.querySelector('.rewind-note[data-note-id="' + cssEscape(id) + '"] .rewind-note-text');
+    if (text) text.textContent += " (undone)";
+    // the prompt the rewind put back into the composer is part of the conversation again
+    const prompt = T.rewoundPrompt;
+    T.rewoundPrompt = "";
+    if (!prompt) return;
+    if (!isActiveTab()) {
+      if (T.composer && T.composer.text === prompt) T.composer = null;
+    } else if (input.value === prompt) {
+      input.value = "";
+      autoGrow();
+      updateSendEnabled();
+    }
   }
 
   /** Absolute path for a repo-relative checkpoint path (so "open in VS" works). */
@@ -1604,13 +1648,14 @@
       T.curTurnFooter = null;
       setPromptSuggestion(""); // a suggestion predicts the prompt for the turn that just ended
       T.stopRequested = false;
+      T.hasWorked = true;
     }
     // Turn no longer active (ended / errored / interrupted) → clear the running-agents list; a stray
     // agent whose result was missed can't outlive the turn.
     if (s !== "working" && s !== "waiting-permission") clearRunningAgents();
     renderStatusChrome();
-    if (s === "working" || s === "waiting-permission") showWorkingIndicator(s === "waiting-permission");
-    else hideWorkingIndicator();
+    if (isTurnActive()) clearEmptyState();
+    renderStage();
     updateSendEnabled(); // send ↔ queue ↔ un-queue
     updateTurnLocks();
     const wasActive = prev === "working" || prev === "waiting-permission";
@@ -1638,67 +1683,18 @@
     const s = state.status;
     statusbar.setAttribute("data-state", s);
     statusText.textContent = T.statusText || STATUS_TEXT[s] || s;
-    statusText.title = T.statusDetail || "";
+    statusText.title = T.statusDetail || statusText.textContent; // the text may be cut in a narrow panel
   }
 
-  // "Working" indicator — a flying rocket + a random Space-Astrogator one-liner, pinned to the
-  // bottom of the transcript while a turn runs (appendNode keeps it last). The phrases come from
-  // the build-time config (WebUI/config.js → workingPhrases); the fallback keeps it working if
-  // config.js is missing or supplies an empty/invalid list (e.g. isolated browser testing).
-  const WORKING_PHRASES = (Array.isArray(CPFC_CFG.workingPhrases)
-    && CPFC_CFG.workingPhrases.filter((p) => typeof p === "string" && p.trim()).length)
-    ? CPFC_CFG.workingPhrases.filter((p) => typeof p === "string" && p.trim())
-    : ["Working…"];
-  function randomWorkingPhrase() {
-    if (WORKING_PHRASES.length <= 1) return WORKING_PHRASES[0] || "";
-    let i;
-    do { i = Math.floor(Math.random() * WORKING_PHRASES.length); } while (i === T.workingPhraseIdx);
-    T.workingPhraseIdx = i;
-    return WORKING_PHRASES[i];
-  }
-  // Shown for the whole turn — also while it waits for an approval/answer (`waiting`: the rocket rests, the
-  // line says so). Its stop button is the turn's stop: the send button stays free for queuing the next prompt.
-  function showWorkingIndicator(waiting) {
-    if (!T.workingEl || !T.workingEl.parentNode) {
-      T.workingEl = el("div", "working-indicator");
-      T.workingEl.appendChild(el("span", "rocket", "🚀"));
-      T.workingEl.appendChild(el("span", "wi-text", randomWorkingPhrase()));
-      T.workingEl.appendChild(el("span", "wi-dots"));
-      const stop = el("button", "wi-stop");
-      stop.type = "button";
-      stop.appendChild(svg('<rect x="6" y="6" width="12" height="12" rx="2"/>', { width: 10, height: 10, fill: "currentColor", stroke: "none" }));
-      stop.appendChild(el("span", null, "Stop"));
-      stop.addEventListener("click", requestStop);
-      T.workingEl.appendChild(stop);
-      clearEmptyState();
-      const atBottom = isNearBottom();
-      T.inner.appendChild(T.workingEl);
-      if (atBottom) scrollToBottom();
-    }
-    const wasWaiting = T.workingEl.classList.contains("waiting");
-    T.workingEl.classList.toggle("waiting", !!waiting);
-    const t = T.workingEl.querySelector(".wi-text");
-    if (waiting) t.textContent = "Waiting for your answer";
-    else if (wasWaiting) t.textContent = randomWorkingPhrase(); // back to work
-    updateStopTitle();
+  // The rocket and the astronaut above the composer (stage.js) show the active tab. The stop button there is the turn's stop: the
+  // send button stays free for queuing the next prompt.
+  const stage = window.AstroStage.create(document.getElementById("stage"), { config: CPFC_CFG, onStop: () => requestStop() });
+  const STAGE_STATE = { working: "work", "waiting-permission": "ask", error: "error" };
+  function renderStage() {
+    if (isActiveTab()) stage.set(T.id, STAGE_STATE[state.status] || "idle", T.stopRequested ? "stopped" : "done");
   }
   function updateStopTitle() {
-    const b = T.workingEl && T.workingEl.querySelector(".wi-stop");
-    if (b) b.title = state.queued ? "Stop the turn — the queued prompt is not sent and stays in the input" : "Stop the turn";
-  }
-  // swap the rocket's one-liner whenever new content lands in the transcript
-  function refreshWorkingPhrase() {
-    if (!T.workingEl || T.workingEl.classList.contains("waiting")) return;
-    const t = T.workingEl.querySelector(".wi-text");
-    if (t) t.textContent = randomWorkingPhrase();
-  }
-  function hideWorkingIndicator() {
-    if (T.workingEl && T.workingEl.parentNode) {
-      const atBottom = isNearBottom();
-      T.workingEl.parentNode.removeChild(T.workingEl);
-      if (atBottom) scrollToBottom(); // stay pinned after the rocket leaves the bottom
-    }
-    T.workingEl = null;
+    if (isActiveTab()) stage.stopTitle(state.queued ? "Stop the turn — the queued prompt is not sent and stays in the input" : "Stop the turn");
   }
 
   /** ≥75% warn (yellow), ≥90% crit (red) — applied to the S/W usage meters. */
@@ -1715,10 +1711,18 @@
     renderContextMeter();
     if (state.plan) {
       planLabel.textContent = state.plan;
+      planBadge.title = state.plan;
       planBadge.hidden = false;
     } else {
       planBadge.hidden = true;
     }
+  }
+
+  /** "Session 12%" — the name's tail is its own span, so a narrow panel can shorten it to "S 12%" (CSS). */
+  function setMeterLabel(labelEl, name, value) {
+    labelEl.textContent = name[0];
+    labelEl.appendChild(el("span", "meter-name-rest", name.slice(1)));
+    labelEl.appendChild(document.createTextNode(" " + value));
   }
 
   // Renders one usage meter. A window with no fetched value yet (fetchedAt null — e.g. right after VS
@@ -1729,7 +1733,7 @@
   function renderMeter(meterEl, fillEl, labelEl, name, pct, resetsAt, fetchedAt) {
     if (!hasUsageData(fetchedAt)) {
       fillEl.style.width = "0%";
-      labelEl.textContent = name + " —";
+      setMeterLabel(labelEl, name, "—");
       meterEl.classList.remove("warn", "crit");
       meterEl.classList.add("stale");
       meterEl.title = name + " usage: not available yet (waiting for the first /usage report)";
@@ -1737,7 +1741,7 @@
     }
     const p = clampPct(pct);
     fillEl.style.width = p + "%";
-    labelEl.textContent = name + " " + p + "%";
+    setMeterLabel(labelEl, name, p + "%");
     setMeterLevel(meterEl, p);
     const stale = isStaleUsage(fetchedAt);
     meterEl.classList.toggle("stale", stale);
@@ -1767,7 +1771,7 @@
     const f = contextFigures();
     if (!f) {
       meterContext.style.width = "0%";
-      labelContext.textContent = "Context —";
+      setMeterLabel(labelContext, "Context", "—");
       statusContext.classList.remove("warn", "crit");
       statusContext.classList.add("stale");
       statusContext.title = "Context usage: available after the first turn";
@@ -1778,7 +1782,7 @@
       ? state.contextUsage.percentage : f.used / f.max * 100;
     const p = clampPct(raw);
     meterContext.style.width = p + "%";
-    labelContext.textContent = "Context " + p + "%";
+    setMeterLabel(labelContext, "Context", p + "%");
     statusContext.classList.remove("stale");
     setMeterLevel(statusContext, p);
     statusContext.title = "Context: " + formatTokensShort(f.used) + " / " + formatTokensShort(f.max)
@@ -2084,7 +2088,9 @@
 
   /**
    * Verbosity:
-   *  - compact  → hides system notes, thinking and every tool card that doesn't need the user (finished\r\n   *               ones, incl. auto-accepted edits, and the todo card); approvals, questions and a running\r\n   *               command stay (CSS .v-compact)
+   *  - compact  → hides system notes, thinking and every tool card that doesn't need the user (finished
+   *               ones, incl. auto-accepted edits, and the todo card); approvals, questions and a running
+   *               command stay (CSS .v-compact)
    *  - normal   → everything shown; thinking + tool cards collapsed (click to expand)
    *  - detailed → thinking + tool cards expanded by default (input/output visible)
    * Switching re-applies the density to cards already in the transcript (todo cards stay open).
@@ -2108,17 +2114,20 @@
   function formatNum(n) { return (Number(n) || 0).toLocaleString("en-US"); }
 
   // -------------------------------------------------------------------------
-  // Tab strip (header) — up to three chat tabs. The host owns the list (tabs.state); a click switches at
-  // once and tells the host (tab.select). Each tab shows its title and a status marker: working (spinner),
-  // needs you (permission / question / plan, orange), finished while you were elsewhere (green), error (red).
-  // Rename: the pencil of the active tab or a double-click on its title.
+  // Chat strip (header) — the latest chats, at most 10. The host owns the list and its order (tabs.state); a click
+  // switches at once and tells the host (tab.select). As many are shown as fit (fitStrip), the rest is at the top of the
+  // history. Each chat shows its title and a status marker: working (spinner), needs you (permission / question / plan,
+  // orange), finished while you were elsewhere (green), error (red). Rename: the pencil of the active chat or a double-click.
+  // Remote Control: the broadcast icon next to the pencil; while it runs in a chat it stays visible in the accent color.
+  // Drag & drop reorders, or drops a chat on the history / archive button; right-click has the same as a menu.
   // -------------------------------------------------------------------------
   const tabStripEl = $("tab-strip");
   const transcriptHost = firstTranscriptInner.parentNode; // where the tabs' transcript containers live
-  let maxTabs = 3;
+  const CHAT_MIN = 90, CHAT_MIN_ACTIVE = 112; // readable widths incl. the gap — keep in step with app.css (.chat-tab min-width)
+  const stripRoom = { header: 0, buttons: 0 };
 
   function tabMarker(tab) {
-    if (tab.remoteActive) return "remote";
+    if (tab.remoteActive) return ""; // its broadcast icon shows that
     if (tab.status === "waiting-permission") return "attention";
     if (tab.status === "working") return "working";
     if (tab.status === "error" && tab !== activeTab) return "error";
@@ -2126,16 +2135,54 @@
     return "";
   }
   const TAB_MARKER_TITLES = {
-    remote: "Remote control runs in this tab",
     attention: "Claude needs you here (approval, question or plan)",
     working: "Claude is working",
     error: "The last turn ended with an error",
     done: "Finished — not seen yet",
   };
 
+  /** Text or attachments in the composer that were not sent. */
+  function hasDraft(tab) {
+    const text = tab === activeTab ? input.value : tab.composer ? tab.composer.text : "";
+    return tab.attachments.length > 0 || /\S/.test(text || "");
+  }
+
+  /** Measures the header. On a resize only: reading sizes on every keystroke would lay out the whole page. */
+  function measureHeader() {
+    const header = $("header");
+    const style = getComputedStyle(header);
+    stripRoom.header = header.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    stripRoom.buttons = 0;
+    header.querySelectorAll(".strip-actions, .header-actions").forEach((x) => { stripRoom.buttons += x.offsetWidth + (parseFloat(style.columnGap) || 0); });
+  }
+
+  /** Which chats fit? From left to right, but never without the one on screen and those that need to be seen. */
+  function fitStrip() {
+    if (!stripRoom.header) measureHeader();
+    let room = stripRoom.header ? stripRoom.header - stripRoom.buttons : Infinity;
+    const must = (tab) => tab === activeTab || !!tabMarker(tab) || !!tab.remoteMsg || tab.backgroundTasks.length > 0
+      || tab.turnReview.files.length > 0 || tab.queued || hasDraft(tab);
+    tabs.forEach((tab) => {
+      tab.fits = must(tab);
+      if (tab.fits) room -= tab === activeTab ? CHAT_MIN_ACTIVE : CHAT_MIN;
+    });
+    tabStripEl.classList.toggle("squeezed", room < 0);
+    for (const tab of tabs) {
+      if (tab.fits) continue;
+      if (room < CHAT_MIN) break; // the ones further right don't jump ahead
+      tab.fits = true;
+      room -= CHAT_MIN;
+    }
+  }
+  function visibleTabs() { return tabs.filter((tab) => tab.fits); }
+
   function renderTabStrip() {
-    if (!tabStripEl) return;
+    if (!tabStripEl || stripDrag) return; // the strip holds still while a chat is dragged
+    fitStrip();
+    const shown = visibleTabs();
     tabs.forEach((tab, i) => {
+      const draft = hasDraft(tab);
+      if (draft !== tab.draftSent) { tab.draftSent = draft; post("tab.draft", { tab: tab.id, draft }); } // it keeps its place then
       let node = tab.stripEl;
       if (!node) {
         node = tab.stripEl = el("div", "chat-tab");
@@ -2149,59 +2196,178 @@
         rename.appendChild(svg('<path d="M4 20h4L18 10l-4-4L4 16z"/><path d="M13 7l4 4"/>', { width: 11, height: 11, "stroke-width": 1.8 }));
         rename.addEventListener("click", (e) => { e.stopPropagation(); if (tab === activeTab) openRenameModal(); });
         node.appendChild(rename);
-        const close = el("button", "chat-tab-btn chat-tab-close");
-        close.type = "button";
-        close.title = "Close this tab (the chat stays in the history)";
-        close.setAttribute("aria-label", "Close tab");
-        close.appendChild(svg('<path d="M6 6l12 12M18 6L6 18"/>', { width: 11, height: 11, "stroke-width": 2 }));
-        close.addEventListener("click", (e) => { e.stopPropagation(); requestCloseTab(tab); });
-        node.appendChild(close);
-        node.addEventListener("click", () => selectTab(tab));
+        const remote = el("button", "chat-tab-btn chat-tab-remote");
+        remote.type = "button";
+        remote.appendChild(svg('<circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49M7.76 16.24a6 6 0 0 1 0-8.49M19.07 4.93a10 10 0 0 1 0 14.14M4.93 19.07a10 10 0 0 1 0-14.14"/>', { width: 13, height: 13, "stroke-width": 2 }));
+        remote.addEventListener("click", (e) => { e.stopPropagation(); onTabRemoteClick(tab); });
+        node.appendChild(remote);
+        node.addEventListener("click", () => { if (!stripDragged) selectTab(tab); });
+        node.addEventListener("keydown", (e) => onStripKey(e, tab));
+        node.addEventListener("pointerdown", (e) => onStripPointerDown(e, tab));
+        node.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); }); // no auto-scroll
+        node.addEventListener("auxclick", (e) => { if (e.button === 1) { e.preventDefault(); requestTakeOut(tab, "history"); } });
+        node.addEventListener("contextmenu", (e) => { e.preventDefault(); e.stopPropagation(); openChatMenu(e, tab); });
         node.addEventListener("dblclick", (e) => {
           if (tab !== activeTab || e.target.closest(".chat-tab-btn")) return;
           openRenameModal();
         });
       }
       if (tabStripEl.children[i] !== node) tabStripEl.insertBefore(node, tabStripEl.children[i] || null);
+      node.hidden = !tab.fits;
       const title = tab.title || "Untitled";
       node.querySelector(".chat-tab-title").textContent = title;
       const marker = tabMarker(tab);
       const mark = node.querySelector(".chat-tab-mark");
       mark.className = "chat-tab-mark" + (marker ? " " + marker : "");
-      node.title = title + (marker ? " — " + TAB_MARKER_TITLES[marker] : "");
+      node.title = title + (marker ? " — " + TAB_MARKER_TITLES[marker] : "") + (shown.length > 1 && tab.fits ? " (Alt+" + ((shown.indexOf(tab) + 1) % 10) + ")" : "");
+      const remoteBtn = node.querySelector(".chat-tab-remote");
+      const remoteOn = !!tab.remoteMsg; // running, starting, or waiting for the turn to end
+      remoteBtn.classList.toggle("on", remoteOn);
+      remoteBtn.setAttribute("aria-pressed", remoteOn ? "true" : "false");
+      remoteBtn.title = !remoteOn ? "Remote control — continue this chat on your phone"
+        : tab !== activeTab ? "Remote control is on in this chat"
+        : "Remote control is on — click to show/hide the code";
+      remoteBtn.setAttribute("aria-label", "Remote control");
       node.classList.toggle("active", tab === activeTab);
       node.setAttribute("aria-selected", tab === activeTab ? "true" : "false");
-      node.classList.toggle("single", tabs.length === 1); // one tab = the old title: no ✕
+      node.tabIndex = tab === activeTab ? 0 : -1; // arrow keys move between them
+      node.classList.toggle("single", shown.length === 1); // like a title
     });
-    // drop nodes of closed tabs, keep the "+" last
+    // drop the nodes of chats that left
     Array.prototype.slice.call(tabStripEl.children).forEach((node) => {
-      if (node.classList.contains("chat-tab") && !tabs.some((tab) => tab.stripEl === node)) node.remove();
+      if (!tabs.some((tab) => tab.stripEl === node)) node.remove();
     });
-    let add = tabStripEl.querySelector(".chat-tab-add");
-    if (!add) {
-      add = el("button", "icon-btn small chat-tab-add");
-      add.type = "button";
-      add.title = "New tab — another chat side by side";
-      add.setAttribute("aria-label", "New tab");
-      add.appendChild(svg('<path d="M12 5v14M5 12h14"/>', { width: 13, height: 13, "stroke-width": 2 }));
-      add.addEventListener("click", () => { if (tabs.length < maxTabs) post("tab.new", {}); });
+    refreshChatsPanel(); // what does not fit is listed there
+  }
+
+  function onStripKey(e, tab) {
+    if (e.target !== tab.stripEl || e.ctrlKey || e.altKey) return;
+    const step = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
+    if (!step) return;
+    e.preventDefault();
+    const shown = visibleTabs();
+    selectTab(shown[(shown.indexOf(tab) + step + shown.length) % shown.length]);
+    activeTab.stripEl.focus();
+  }
+
+  // ── drag & drop ──────────────────────────────────────────────────────────
+  // Pointer events, not HTML5 drag: that one belongs to the file drop, and WebView2 hands it to Visual Studio.
+  let stripDrag = null;      // { tab, ghost, marker, before, target }
+  let stripDragged = false;  // swallows the click that follows a drop
+
+  function onStripPointerDown(e, tab) {
+    if (e.button !== 0 || e.target.closest(".chat-tab-btn")) return;
+    const node = tab.stripEl, startX = e.clientX, startY = e.clientY;
+    stripDragged = false;
+    const move = (ev) => {
+      if (!stripDrag) {
+        if (Math.abs(ev.clientX - startX) + Math.abs(ev.clientY - startY) < 6) return;
+        beginStripDrag(tab);
+      }
+      moveStripDrag(ev);
+    };
+    const end = (ev) => {
+      node.removeEventListener("pointermove", move);
+      node.removeEventListener("pointerup", end);
+      node.removeEventListener("pointercancel", end);
+      document.removeEventListener("keydown", cancel, true);
+      if (stripDrag) finishStripDrag(ev.type === "pointerup");
+    };
+    const cancel = (ev) => {
+      if (ev.key !== "Escape" || !stripDrag) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      end({ type: "cancel" });
+    };
+    node.setPointerCapture(e.pointerId);
+    node.addEventListener("pointermove", move);
+    node.addEventListener("pointerup", end);
+    node.addEventListener("pointercancel", end);
+    document.addEventListener("keydown", cancel, true);
+  }
+
+  function beginStripDrag(tab) {
+    closeAllOverlays();
+    const ghost = el("div", "strip-ghost", tab.title || "Untitled");
+    const marker = el("div", "strip-drop");
+    marker.hidden = true;
+    document.body.appendChild(ghost);
+    $("header").appendChild(marker);
+    tab.stripEl.classList.add("dragging");
+    [$("btn-history"), $("btn-archive")].forEach((b) => b.classList.add("drop-target"));
+    stripDrag = { tab, ghost, marker, before: undefined, target: null };
+    stripDragged = true;
+  }
+
+  function moveStripDrag(e) {
+    const d = stripDrag;
+    d.ghost.style.left = Math.min(e.clientX + 10, window.innerWidth - d.ghost.offsetWidth - 4) + "px";
+    d.ghost.style.top = e.clientY + 12 + "px";
+    const over = (b) => {
+      const r = b.getBoundingClientRect();
+      return e.clientX >= r.left - 2 && e.clientX <= r.right + 2 && e.clientY >= r.top - 8 && e.clientY <= r.bottom + 8;
+    };
+    const history = $("btn-history"), archive = $("btn-archive");
+    d.target = over(history) ? "history" : over(archive) ? "archive" : null;
+    history.classList.toggle("drop-over", d.target === "history");
+    archive.classList.toggle("drop-over", d.target === "archive");
+    const header = $("header").getBoundingClientRect(), strip = tabStripEl.getBoundingClientRect();
+    d.before = undefined; // nowhere
+    if (!d.target && e.clientY <= header.bottom + 20 && e.clientX <= strip.right + 24) {
+      const shown = visibleTabs();
+      const next = shown.find((x) => { const r = x.stripEl.getBoundingClientRect(); return e.clientX < r.left + r.width / 2; });
+      const last = shown[shown.length - 1];
+      // behind the last one that is visible, not behind the ones that don't fit
+      d.before = next || tabs[tabs.indexOf(last) + 1] || null;
+      const at = next ? next.stripEl.getBoundingClientRect().left - 2 : last.stripEl.getBoundingClientRect().right;
+      d.marker.style.left = at - header.left + "px";
     }
-    if (tabStripEl.lastChild !== add) tabStripEl.appendChild(add);
-    add.hidden = tabs.length >= maxTabs;
+    d.marker.hidden = d.before === undefined;
+  }
+
+  function finishStripDrag(drop) {
+    const d = stripDrag;
+    stripDrag = null;
+    d.ghost.remove();
+    d.marker.remove();
+    d.tab.stripEl.classList.remove("dragging");
+    [$("btn-history"), $("btn-archive")].forEach((b) => b.classList.remove("drop-target", "drop-over"));
+    setTimeout(() => { stripDragged = false; }, 0); // after the click
+    if (drop && d.target && tabs.indexOf(d.tab) >= 0) requestTakeOut(d.tab, d.target);
+    else if (drop && d.before !== undefined && d.before !== d.tab && tabs.indexOf(d.tab) >= 0) {
+      tabs.splice(tabs.indexOf(d.tab), 1); // at once; the host confirms with tabs.state
+      tabs.splice(d.before ? tabs.indexOf(d.before) : tabs.length, 0, d.tab);
+      post("chat.move", { id: d.tab.id, before: d.before ? d.before.id : null });
+    }
+    renderTabStrip();
+  }
+
+  /** Right-click on a chat (or the menu key while it has the focus). */
+  function openChatMenu(e, tab) {
+    const r = tab.stripEl.getBoundingClientRect();
+    const byKey = !e.clientX && !e.clientY;
+    openContextMenu(byKey ? r.left : e.clientX, byKey ? r.bottom : e.clientY, [
+      ["Rename…", () => { selectTab(tab); openRenameModal(); }],
+      [tab.remoteMsg ? "Show remote control" : "Remote control", () => { if (!tab.remoteMsg || tab !== activeTab) onTabRemoteClick(tab); }],
+      ["Move to the history", () => requestTakeOut(tab, "history")],
+      ["Archive", () => requestTakeOut(tab, "archive")],
+    ]);
+    if (byKey) openOverlay.el.querySelector("button").focus();
   }
 
   /** host→web tabs.state: the tab list (strip order) and the active tab. */
   function applyTabsState(m) {
     const ids = (m.tabs || []).map((x) => x && x.id).filter(Boolean);
     if (!ids.length) return;
-    if (m.max) maxTabs = m.max;
     ids.forEach((id) => { if (!tabById(id)) createTab(id); });
     tabs.slice().forEach((tab) => { if (ids.indexOf(tab.id) < 0) removeTab(tab); });
     tabs.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
     const target = tabById(m.activeId) || tabs[0];
     if (target !== activeTab) showTab(target);
     renderTabStrip();
+    if (focusNextChat) { focusNextChat = false; focusComposer(); }
   }
+  let focusNextChat = false; // a chat was asked for (new, history, archive) → type right away once it is there
 
   function removeTab(tab) {
     const i = tabs.indexOf(tab);
@@ -2231,7 +2397,7 @@
     closeAtAutocomplete();
     if (prev && prev !== tab && tabs.indexOf(prev) >= 0) {
       inTab(prev, () => {
-        prev.atBottom = isNearBottom();
+        isNearBottom(); // takes a pending scroll into prev.atBottom
         prev.scrollTop = transcript.scrollTop;
         prev.composer = { text: input.value, selStart: input.selectionStart, selEnd: input.selectionEnd };
       });
@@ -2246,7 +2412,8 @@
     if (c) { input.selectionStart = c.selStart; input.selectionEnd = c.selEnd; }
     renderTabChrome();
     if (tab.atBottom) scrollToBottom(true);
-    else { transcript.scrollTop = tab.scrollTop; updateJumpPill(); }
+    else { transcript.scrollTop = lastScrollTop = tab.scrollTop; updateJumpPill(); }
+    if (find.open) refreshFind(); // the bar stays and searches the chat now shown
   }
 
   /** Re-renders everything outside the transcript that shows the active tab. */
@@ -2254,6 +2421,7 @@
     updateTitle();
     updateModelModeLabel();
     renderStatusChrome();
+    renderStage();
     renderContextMeter();
     renderTasksBanner();
     renderRunningAgents();
@@ -2270,23 +2438,27 @@
     renderTabStrip();
   }
 
-  /** ✕ on a tab: while its turn runs (or a review / queued prompt would be lost) ask first. */
-  function requestCloseTab(tab) {
+  /** Moves a chat out of the strip, into the history or the archive. Asks first when something would be cut short. */
+  function requestTakeOut(tab, where) {
     if (tab.remoteActive) {
-      showNotify({ level: "warning", message: "End remote control before closing this tab.", autoClose: 6000 });
+      showNotify({ level: "warning", message: "End remote control first — this chat is still in use.", autoClose: 6000 });
       return;
     }
-    const busy = tab.status === "working" || tab.status === "waiting-permission";
-    const review = tab.turnReview && tab.turnReview.files.length > 0;
-    if (!busy && !review) { post("tab.close", { id: tab.id }); return; }
+    const go = () => post(where === "archive" ? "chat.archive" : "chat.toHistory", { id: tab.id });
+    const working = tab.status === "working" || tab.status === "waiting-permission";
+    const name = "“" + (tab.title || "Untitled") + "”";
+    const why = working ? "Claude is still working in " + name + ". This stops the turn."
+      : tab.backgroundTasks.length ? "Agents or commands of " + name + " are still running in the background. This stops them."
+      : tab.turnReview.files.length ? "The changed files of " + name + " are still waiting for review. The changes stay as they are."
+      : hasDraft(tab) ? "The text you have not sent in " + name + " will be lost."
+      : "";
+    if (!why) { go(); return; }
     openConfirmModal({
-      title: "Close this tab?",
-      message: busy
-        ? "Claude is still working in \"" + (tab.title || "Untitled") + "\". Closing the tab stops the turn; the chat stays in the history."
-        : "The changed files of \"" + (tab.title || "Untitled") + "\" are still waiting for review. Closing the tab keeps the changes as they are.",
-      confirmLabel: busy ? "Stop and close" : "Close tab",
-      danger: busy,
-      onConfirm: () => post("tab.close", { id: tab.id }),
+      title: where === "archive" ? "Archive this chat?" : "Move this chat to the history?",
+      message: why + " The chat itself is kept.",
+      confirmLabel: working ? "Stop and move" : "Move",
+      danger: working || tab.backgroundTasks.length > 0,
+      onConfirm: go,
     });
   }
 
@@ -2459,13 +2631,8 @@
   function appendNode(node) {
     clearEmptyState();
     const atBottom = isNearBottom();
-    // keep the "working" rocket pinned to the very bottom — new content goes above it
-    if (T.workingEl && T.workingEl.parentNode === T.inner) {
-      T.inner.insertBefore(node, T.workingEl);
-      refreshWorkingPhrase(); // new chat content → swap the rocket's one-liner
-    } else {
-      T.inner.appendChild(node);
-    }
+    T.inner.appendChild(node);
+    if (isActiveTab()) stage.news();
     if (atBottom) scrollToBottom();
     else updateJumpPill();
     return node;
@@ -2477,7 +2644,7 @@
   function renderUserMessage(text, attachments, meta) {
     const { row, body } = makeMsgRow("user", "›");
     body.classList.add("md");
-    body.appendChild(renderMarkdown(text));
+    body.appendChild(renderMarkdown(text, { user: true }));
     appendMsgAttachments(body, attachments);
     // Kept verbatim so a conversation rewind can put this prompt back into the composer.
     row.dataset.prompt = text || "";
@@ -3049,7 +3216,7 @@
 
   function toolOutput(m) {
     if (!m.id || (!m.text && !m.start)) return;
-    const card = T.inner.querySelector('.tool-card[data-tool-id="' + cssEscape(m.id) + '"]');
+    const card = toolCardFor(m.id);
     // A late chunk after the result (host posts race) must not re-open a finished console.
     if (!card || isToolCardFinished(card)) return;
     ensureToolStopButton(card); // a live console = a running shell command the host can kill
@@ -3060,10 +3227,21 @@
     renderToolConsole(con, con._raw);
   }
 
+  /** The card a running tool shows its output in: its tool card, or the permission card that replaced it. */
+  function toolCardFor(id) {
+    if (id == null) return null;
+    const card = T.inner.querySelector('.tool-card[data-tool-id="' + cssEscape(id) + '"]');
+    if (card) return card;
+    const perm = T.inner.querySelector('.perm-card.decided[data-request-id="' + cssEscape(id) + '"]');
+    return perm && !perm.classList.contains("rejected-by-user") && !perm.classList.contains("expired") ? perm : null;
+  }
+  const isPermCard = (card) => card.classList.contains("perm-card");
+  const toolCardBody = (card) => card.querySelector(".tool-body") || card.querySelector(".perm-json") || card.querySelector(".perm-body");
+
   function ensureToolConsole(card) {
     let con = card.querySelector(".tool-console");
     if (con) return con;
-    const body = card.querySelector(".tool-body");
+    const body = toolCardBody(card);
     if (!body) return null;
     con = el("pre", "tool-console live");
     body.appendChild(con);
@@ -3083,6 +3261,7 @@
   }
 
   function isToolCardFinished(card) {
+    if (isPermCard(card)) return !card.classList.contains("approved") || card.classList.contains("applied") || card.classList.contains("failed");
     return card.classList.contains("tool-ok") || card.classList.contains("tool-err")
       || card.classList.contains("tool-stopped");
   }
@@ -3093,8 +3272,8 @@
   // handy when a command with a huge timeout has obviously already failed.
   function ensureToolStopButton(card) {
     if (card.querySelector(".tool-stop-btn")) return;
-    const head = card.querySelector(".tool-head");
-    const status = head && head.querySelector(".tool-status");
+    const head = card.querySelector(".tool-head, .perm-head");
+    const status = head && head.querySelector(".tool-status, .perm-status");
     if (!status) return;
     const btn = el("button", "tool-stop-btn");
     btn.type = "button";
@@ -3107,14 +3286,14 @@
       btn.disabled = true;
       btn.title = "Stopping…";
       card.dataset.stopRequested = "1";
-      post("tool.stop", { id: card.dataset.toolId });
+      post("tool.stop", { id: card.dataset.toolId || card.dataset.requestId });
     });
     head.insertBefore(btn, status);
   }
 
   /** Host could not kill the command (already gone / process not found) — re-arm the button. */
   function toolStopFailed(m) {
-    const card = T.inner.querySelector('.tool-card[data-tool-id="' + cssEscape(m.id) + '"]');
+    const card = toolCardFor(m.id);
     if (!card) return;
     delete card.dataset.stopRequested;
     const btn = card.querySelector(".tool-stop-btn");
@@ -3144,7 +3323,8 @@
     });
     // likewise an approved permission card whose permission.result never came: the action can't still
     // be running once the turn is over — drop its spinner, keep the "Approved" badge
-    T.inner.querySelectorAll(".perm-card .perm-spinner").forEach((sp) => sp.remove());
+    T.inner.querySelectorAll(".perm-card .perm-spinner, .perm-card .tool-stop-btn").forEach((n) => n.remove());
+    T.inner.querySelectorAll(".perm-card .tool-console.live").forEach((con) => con.classList.remove("live"));
   }
 
   // Sticks to the bottom while the user is at the bottom; leaves a scrolled-up view alone.
@@ -3173,10 +3353,15 @@
     agentEnd(m.id); // if this result is for a running Task agent, drop it from the live list
     const showEl = m.id != null && T.inner.querySelector('.show-card[data-tool-id="' + cssEscape(m.id) + '"]');
     if (showEl) return applyShowResult(showEl, m.status, m.summary);
-    const card = T.inner.querySelector('.tool-card[data-tool-id="' + cssEscape(m.id) + '"]');
+    const card = toolCardFor(m.id);
     if (!card || card.classList.contains("tool-stopped")) return;
     const stopBtn = card.querySelector(".tool-stop-btn");
     if (stopBtn) stopBtn.remove();
+    if (isPermCard(card)) { // its badge follows with permission.result
+      if (!finishToolConsole(card.querySelector(".tool-console"), m.summary))
+        appendPermOutput(card, m.summary, m.status !== "ok");
+      return;
+    }
     // Killed via the card's stop button: the CLI reports exit code 1 — show "stopped", not "failed",
     // but keep the output (finish the console below).
     if (card.dataset.stopRequested && m.status !== "ok") {
@@ -3215,12 +3400,12 @@
   function appendToolOutput(card, name, summary, isError) {
     const text = String(summary || "");
     if (!text.trim()) return;
-    const bodyWrap = card.querySelector(".tool-body");
+    const bodyWrap = toolCardBody(card);
     if (!bodyWrap || bodyWrap.querySelector(".tool-output")) return;
     // Edit/Write show their diff; the success line ("The file … has been updated") adds nothing
     if (!isError && bodyWrap.classList.contains("has-diff")) return;
     // a one-line result the head already shows (no input-derived label) needs no copy below
-    if (!card.dataset.headLabel && text.indexOf("\n") < 0 && text.length <= 160) return;
+    if (!isPermCard(card) && !card.dataset.headLabel && text.indexOf("\n") < 0 && text.length <= 160) return;
     const out = el("pre", "tool-output" + (isError ? " is-error" : ""));
     out.textContent = text;
     bodyWrap.appendChild(out);
@@ -3234,6 +3419,13 @@
       });
       bodyWrap.appendChild(btn);
     }
+  }
+
+  /** The output of an approved tool in its permission card. A successful edit shows its diff and an approved plan
+      itself — their success line adds nothing (same rule as the host's RecordPermissionOutput). */
+  function appendPermOutput(card, summary, isError) {
+    if (!isError && card.querySelector(".diff, .plan-body, .perm-editreview")) return;
+    appendToolOutput(card, "", summary, isError);
   }
 
   // Short one-line preview of a tool's input for card headers (e.g. the Bash/PowerShell
@@ -3448,20 +3640,26 @@
       // host echoes back as the original input (= every hunk accepted).
       const acceptAll = el("button", "btn-approve", "Accept all");
       acceptAll.title = "Apply every change without opening the editor";
+      acceptAll.dataset.key = "a";
       acceptAll.addEventListener("click", () => decidePermission(m.requestId, "allow"));
       const open = el("button", "btn-secondary", "Open in editor");
       open.title = "Open the file and accept/reject each change inline";
+      open.dataset.key = "o";
       open.addEventListener("click", () => post("editReview.open", { requestId: m.requestId }));
       const reject = el("button", "btn-reject", "Reject all");
+      reject.dataset.key = "r";
       reject.addEventListener("click", () => decidePermission(m.requestId, "deny"));
       actions.appendChild(acceptAll);
       actions.appendChild(open);
       actions.appendChild(reject);
+      actions.appendChild(rejectReasonButton(m.requestId));
       card.appendChild(actions);
     } else if (!m.autoApproved) {
       const actions = el("div", "perm-actions");
       const approve = el("button", "btn-approve", "Approve");
+      approve.dataset.key = "a";
       const reject = el("button", "btn-reject", "Reject");
+      reject.dataset.key = "r";
       approve.addEventListener("click", () => decidePermission(m.requestId, "allow"));
       reject.addEventListener("click", () => decidePermission(m.requestId, "deny"));
       actions.appendChild(approve);
@@ -3469,10 +3667,12 @@
       if (m.canApproveAlways) {
         const always = el("button", "btn-always", "Always");
         always.title = "Approve and auto-approve this command/tool from now on";
+        always.dataset.key = "A";
         always.addEventListener("click", () => openApprovePopover(always, m.requestId, m.approveAlwaysSuggestions || []));
         actions.appendChild(always);
       }
       actions.appendChild(reject);
+      actions.appendChild(rejectReasonButton(m.requestId));
       card.appendChild(actions);
     }
 
@@ -3495,6 +3695,44 @@
     }
   }
 
+  // "Reject…": reject and tell Claude why, so it corrects course instead of guessing (or trying the same again).
+  function rejectReasonButton(requestId) {
+    const btn = el("button", "btn-reject btn-reject-why");
+    btn.dataset.key = "w";
+    btn.title = "Reject and tell Claude why";
+    btn.setAttribute("aria-label", btn.title);
+    btn.appendChild(svg('<path d="M21 12a8 8 0 0 1-8 8H4l2.2-2.9A8 8 0 1 1 21 12zM9 10h8M9 14h5"/>', { width: 14, height: 14 }));
+    btn.addEventListener("click", () => {
+      const card = btn.closest(".perm-card");
+      const pop = el("div", "popover approve-pop");
+      pop.appendChild(el("div", "approve-pop-title", "Reject and tell Claude why"));
+      const box = document.createElement("textarea");
+      box.className = "approve-row-input reject-why-input";
+      box.rows = 3;
+      box.maxLength = 4000;
+      box.placeholder = "What should Claude do instead?";
+      box.setAttribute("aria-label", "Reason");
+      pop.appendChild(box);
+      const acts = el("div", "approve-pop-actions");
+      const cancel = el("button", "btn-secondary", "Cancel");
+      const send = el("button", "btn-reject", "Reject");
+      const submit = () => { closeAllOverlays(); decidePermission(requestId, "deny", box.value.trim()); };
+      cancel.addEventListener("click", () => closeAllOverlays());
+      send.addEventListener("click", submit);
+      box.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+        e.preventDefault();
+        submit();
+      });
+      acts.appendChild(cancel);
+      acts.appendChild(send);
+      pop.appendChild(acts);
+      openPopover(btn, pop, { align: "start", side: "top", matchWidthEl: card, hAnchorEl: card });
+      setTimeout(() => box.focus(), 0);
+    });
+    return btn;
+  }
+
   // "Always" → editable popover: review/edit the patterns to add, then approve + persist.
   // Patterns show in an editable list (one row each, like the settings window). The popover is
   // sized to the card. Cancel leaves the card pending.
@@ -3505,6 +3743,28 @@
     pop.appendChild(el("div", "approve-pop-title", "Auto-approve patterns to add"));
 
     const rows = el("div", "approve-list");
+    const warning = el("div", "approve-pop-warn");
+    warning.setAttribute("role", "status");
+    // The host knows which patterns approve any code (`bash -c *`); it answers with patterns.checked.
+    const values = () => Array.prototype.map.call(rows.querySelectorAll(".approve-row-input"), (i) => i.value.trim())
+      .filter(Boolean);
+    const check = () => post("patterns.check", { patterns: values() });
+    let checkTimer = 0;
+    const checkSoon = () => { clearTimeout(checkTimer); checkTimer = setTimeout(() => { if (pop.isConnected) check(); }, 150); };
+    pop.addEventListener("patternschecked", (e) => {
+      const known = values();
+      const warnings = e.detail.filter((w) => known.indexOf(w.pattern) >= 0);
+      warning.textContent = "";
+      rows.querySelectorAll(".approve-row-input").forEach((i) =>
+        i.classList.toggle("broad", warnings.some((w) => w.pattern === i.value.trim())));
+      warnings.forEach((w) => {
+        const line = el("div");
+        line.appendChild(el("code", null, w.pattern));
+        line.appendChild(document.createTextNode(" " + w.text));
+        warning.appendChild(line);
+      });
+      if (openOverlay) openOverlay.reposition();
+    });
     function addRow(value) {
       const row = el("div", "approve-row");
       const inp = document.createElement("input");
@@ -3514,7 +3774,8 @@
       inp.spellcheck = false;
       const del = el("button", "approve-row-del", "✕");
       del.title = "Remove";
-      del.addEventListener("click", () => { row.remove(); if (openOverlay) openOverlay.reposition(); });
+      del.addEventListener("click", () => { row.remove(); check(); if (openOverlay) openOverlay.reposition(); });
+      inp.addEventListener("input", checkSoon);
       row.appendChild(inp);
       row.appendChild(del);
       rows.appendChild(row);
@@ -3527,14 +3788,14 @@
     addBtn.addEventListener("click", () => { addRow("").focus(); if (openOverlay) openOverlay.reposition(); });
     pop.appendChild(addBtn);
 
+    pop.appendChild(warning);
     pop.appendChild(el("div", "approve-pop-hint", "One pattern per row · * = wildcard"));
     const acts = el("div", "approve-pop-actions");
     const cancel = el("button", "btn-reject", "Cancel");
     const save = el("button", "btn-approve", "Add & approve");
     cancel.addEventListener("click", () => closeAllOverlays());
     save.addEventListener("click", () => {
-      const patterns = Array.prototype.map.call(rows.querySelectorAll(".approve-row-input"), (i) => i.value.trim())
-        .filter(Boolean);
+      const patterns = values();
       closeAllOverlays();
       setPermCardState(requestId, "approved");
       post("permission.approveAlways", { requestId: requestId, patterns: patterns });
@@ -3545,6 +3806,7 @@
     acts.appendChild(save);
     pop.appendChild(acts);
     openPopover(anchorBtn, pop, { align: "start", side: "top", matchWidthEl: card, hAnchorEl: card });
+    check();
     setTimeout(() => { const first = rows.querySelector(".approve-row-input"); if (first) first.focus(); }, 0);
   }
 
@@ -3583,15 +3845,18 @@
     const st = card.querySelector(".perm-status");
     if (st) st.textContent = permLabel(status);
     setPermSpinner(card, status === "approved"); // spinner while the approved action executes
+    if (status === "approved" && state.verbosity === "detailed" && !card.querySelector(".diff, .plan-body, .perm-editreview"))
+      card.classList.add("expanded"); // show the output as it comes, like a tool card in this density
+    if (status === "rejected") card.classList.add("rejected-by-user"); // the CLI's error result for it is no output
     return card;
   }
 
-  function decidePermission(requestId, behavior) {
+  function decidePermission(requestId, behavior, reason) {
     setPermCardState(requestId, behavior === "allow" ? "approved" : "rejected");
     if (behavior === "allow") {
       post("permission.decision", { requestId, behavior: "allow" });
     } else {
-      post("permission.decision", { requestId, behavior: "deny", message: "User rejected" });
+      post("permission.decision", { requestId, behavior: "deny", reason: reason || "" });
     }
     state.pendingPermissions.delete(requestId);
     updateSendEnabled();
@@ -3604,7 +3869,9 @@
     card.classList.remove("approved", "applied", "rejected", "failed");
     card.classList.add("decided", m.status, permStatusClass(m.status));
     const st = card.querySelector(".perm-status");
-    if (st) st.textContent = permLabel(m.status);
+    const stopped = m.status === "failed" && !!card.dataset.stopRequested; // by the card's stop button
+    if (st) st.textContent = stopped ? "Stopped" : permLabel(m.status);
+    card.classList.toggle("tool-stopped", stopped);
     setPermSpinner(card, false); // execution finished → drop the spinner
   }
 
@@ -3927,8 +4194,9 @@
     const noLno = !!(opts && opts.noLno);
     const base = startLine && startLine > 0 ? startLine : 1;
     const wrap = el("div", "diff");
-    const oldLines = String(oldText).split("\n");
-    const newLines = String(newText).split("\n");
+    // line endings don't count: Claude writes "\n", so a Windows file used to show up as changed from top to bottom
+    const lines = (t) => (String(t) === "" ? [] : String(t).replace(/\r\n/g, "\n").split("\n"));
+    const oldLines = lines(oldText), newLines = lines(newText);
     let start = 0;
     while (start < oldLines.length && start < newLines.length && oldLines[start] === newLines[start]) start++;
     let endO = oldLines.length, endN = newLines.length;
@@ -3948,10 +4216,32 @@
       line.appendChild(el("span", "diff-text", txt));
       wrap.appendChild(line);
     };
-    for (let i = 0; i < start; i++) addLine(base + i, base + i, " ", "", oldLines[i]);
+    // long unchanged stretches are folded: a Write shows the whole file, however small the change is
+    const addContext = (from, to, shift, keepHead, keepTail) => {
+      const add = (a, b) => { for (let i = a; i < b; i++) addLine(base + i, base + i + shift, " ", "", oldLines[i]); };
+      const hidden = to - from - keepHead - keepTail;
+      if (hidden < 8) { add(from, to); return; }
+      add(from, from + keepHead);
+      const fold = el("button", "diff-fold", "⋯ " + hidden + " unchanged lines");
+      fold.type = "button";
+      fold.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const end = wrap.lastChild;
+        add(from + keepHead, to - keepTail);
+        while (end.nextSibling) wrap.insertBefore(end.nextSibling, fold);
+        fold.remove();
+      });
+      wrap.appendChild(fold);
+      add(to - keepTail, to);
+    };
+    if (start === oldLines.length && start === newLines.length && String(oldText) !== String(newText)) {
+      wrap.appendChild(el("div", "diff-note", "Only the line endings change."));
+      return wrap;
+    }
+    addContext(0, start, 0, 0, 3);
     for (let i = start; i < endO; i++) addLine(base + i, null, "-", "diff-del", oldLines[i]);
     for (let i = start; i < endN; i++) addLine(null, base + i, "+", "diff-add", newLines[i]);
-    for (let i = endO; i < oldLines.length; i++) addLine(base + i, base + endN + (i - endO), " ", "", oldLines[i]);
+    addContext(endO, oldLines.length, endN - endO, 3, 0);
     return wrap;
   }
 
@@ -4064,6 +4354,7 @@
     if (m.contextWindow) state.contextWindow = m.contextWindow;
     if (m.limits) state.limits = m.limits;
     T.taskBatchClosed = true; // next turn's first TaskCreate starts a fresh task list
+    retryMissingFileRefs(); // files Claude named before creating them exist now
     clearRunningAgents();   // turn ended → no agents can still be running
     updateStatusbar();
     // Turns the CLI starts by itself while background tasks run (followUp: each reported task event gets
@@ -4123,63 +4414,68 @@
     if (state.runningAgents.length !== before) renderRunningAgents();
   }
   function clearRunningAgents() {
-    if (!state.runningAgents.length && (!isActiveTab() || agentsRunningEl.hidden)) return;
+    if (!state.runningAgents.length) return;
     state.runningAgents = [];
     renderRunningAgents();
   }
+  /** The subagents the turn waits for, then those in the background (from background.tasks — they outlive the turn). */
   function renderRunningAgents() {
     if (!isActiveTab()) return;
-    agentsRunningEl.innerHTML = "";
-    if (!state.runningAgents.length) { agentsRunningEl.hidden = true; return; }
-    agentsRunningEl.hidden = false;
-    const head = el("div", "agents-running-head",
-      state.runningAgents.length === 1 ? "Agent running" : state.runningAgents.length + " agents running");
-    agentsRunningEl.appendChild(head);
-    state.runningAgents.forEach((a) => {
-      const row = el("div", "agent-run-row");
-      row.appendChild(el("span", "spinner"));
-      row.appendChild(el("span", "agent-run-label", a.label));
-      agentsRunningEl.appendChild(row);
+    const background = T.backgroundTasks.filter(isBackgroundAgent);
+    const rows = state.runningAgents.map((a) => runningRow(a.label))
+      .concat(background.map((t) => runningRow(t.description || "Agent", t.id, "agent")));
+    renderRunningList(agentsRunningEl, rows, rows.length === 1 ? "Agent running" : rows.length + " agents running");
+  }
+  function renderRunningList(host, rows, title) {
+    host.innerHTML = "";
+    host.hidden = !rows.length;
+    if (!rows.length) return;
+    host.appendChild(el("div", "agents-running-head", title));
+    rows.forEach((r) => host.appendChild(r));
+  }
+  /** `stopId`: it runs in the background and can be stopped on its own. */
+  function runningRow(text, stopId, kind) {
+    const row = el("div", "agent-run-row");
+    row.appendChild(el("span", "spinner"));
+    const label = el("span", "agent-run-label", text);
+    label.title = text;
+    row.appendChild(label);
+    if (!stopId) return row;
+    if (kind === "agent") {
+      const where = el("span", "agent-run-where", "in background");
+      where.title = "Claude does not wait for this agent — you can go on chatting. It reports back when it is done.";
+      row.appendChild(where);
+    }
+    const stop = el("button", "tool-stop-btn");
+    stop.type = "button";
+    stop.title = kind === "agent" ? "Stop this agent" : "Stop this background task";
+    stop.setAttribute("aria-label", stop.title);
+    stop.appendChild(iconStop());
+    stop.addEventListener("click", () => {
+      stop.disabled = true;
+      stop.title = "Stopping…";
+      post("background.stop", { id: stopId });
     });
+    row.appendChild(stop);
+    return row;
   }
 
   // -------------------------------------------------------------------------
-  // Background tasks (host→web background.tasks) — e.g. a log capture Claude started with
-  // run_in_background. They outlive the turn: the turn is handed back (you can answer right away, the
-  // message goes into the same CLI process) while the bar shows what still runs, each with a stop
-  // button (web→host background.stop). Host-driven: the list is replaced on every message.
+  // What runs in the background (host→web background.tasks): commands started with run_in_background, monitors
+  // (kind "task", this bar) and background agents (kind "agent", shown with the other agents). They outlive the turn: the turn
+  // is handed back (you can answer right away, the message goes into the same CLI process) while the lists show what
+  // still runs, each with a stop button (web→host background.stop). Host-driven: replaced on every message.
   // -------------------------------------------------------------------------
+  const isBackgroundAgent = (t) => t.kind === "agent";
   function renderBackgroundTasks(tasks) {
     T.backgroundTasks = Array.isArray(tasks) ? tasks.slice() : [];
     renderBackgroundTasksChrome();
+    renderRunningAgents();
   }
   function renderBackgroundTasksChrome() {
     if (!isActiveTab()) return;
-    const tasks = T.backgroundTasks;
-    bgTasksEl.innerHTML = "";
-    if (!tasks.length) { bgTasksEl.hidden = true; return; }
-    bgTasksEl.hidden = false;
-    bgTasksEl.appendChild(el("div", "agents-running-head",
-      tasks.length === 1 ? "Background task running" : tasks.length + " background tasks running"));
-    tasks.forEach((t) => {
-      const row = el("div", "agent-run-row");
-      row.appendChild(el("span", "spinner"));
-      const label = el("span", "agent-run-label", t.description || "Background task");
-      label.title = t.description || "";
-      row.appendChild(label);
-      const stop = el("button", "tool-stop-btn");
-      stop.type = "button";
-      stop.title = "Stop this background task";
-      stop.setAttribute("aria-label", "Stop this background task");
-      stop.appendChild(iconStop());
-      stop.addEventListener("click", () => {
-        stop.disabled = true;
-        stop.title = "Stopping…";
-        post("background.stop", { id: t.id });
-      });
-      row.appendChild(stop);
-      bgTasksEl.appendChild(row);
-    });
+    const rows = T.backgroundTasks.filter((t) => !isBackgroundAgent(t)).map((t) => runningRow(t.description || "Background task", t.id, "task"));
+    renderRunningList(bgTasksEl, rows, rows.length === 1 ? "Background task running" : rows.length + " background tasks running");
   }
 
   // A subagent (Task tool) finished: its own time · tokens · cost, shown as a subordinate
@@ -4306,7 +4602,10 @@
     if (!msg.rewound) return;
     let node = before ? before.nextSibling : T.inner.firstChild;
     while (node) {
-      if (node.classList) node.classList.add("rewound");
+      if (node.classList) {
+        node.classList.add("rewound");
+        if (msg.rewoundBy) node.dataset.rewoundBy = msg.rewoundBy;
+      }
       node = node.nextSibling;
     }
   }
@@ -4316,7 +4615,7 @@
       case "user": {
         const { row, body } = makeMsgRow("user", "›", msg.ts);
         body.classList.add("md");
-        body.appendChild(renderMarkdown(msg.text || ""));
+        body.appendChild(renderMarkdown(msg.text || "", { user: true }));
         appendMsgAttachments(body, msg.attachments);
         row.dataset.prompt = msg.text || "";
         if (msg.id) row.dataset.msgId = msg.id;
@@ -4393,6 +4692,9 @@
           body.appendChild(permInputBody(msg.toolName, msg.input));
         }
         card.appendChild(body);
+        if (msg.id != null) card.dataset.requestId = msg.id; // page reloaded while it runs → its result still lands here
+        if (status === "rejected") card.classList.add("rejected-by-user");
+        if (msg.summary) appendPermOutput(card, msg.summary, status === "failed");
         head.addEventListener("click", () => card.classList.toggle("expanded"));
         T.inner.appendChild(card);
         break;
@@ -4406,7 +4708,7 @@
         break;
       }
       case "rewind": {
-        T.inner.appendChild(buildRewindNote(msg.text || "", msg.files || []));
+        T.inner.appendChild(buildRewindNote(msg));
         break;
       }
       default: {
@@ -4429,80 +4731,175 @@
       .replace(/'/g, "&#39;");
   }
 
-  function renderMarkdown(src) {
+  /**
+   * CommonMark/GFM subset: paragraphs, headings, nested lists (with task boxes), quotes, rules, tables, fenced code.
+   * opts.user = a prompt: shown as typed, so line breaks stay and "# …" is no heading (pasted shell comments).
+   * opts.refs = false = no file links (text that does not come from a chat).
+   */
+  function renderMarkdown(src, opts) {
+    opts = opts || {};
     const frag = document.createDocumentFragment();
-    const text = String(src == null ? "" : src);
-    // split out fenced code blocks
-    const parts = [];
-    const fence = /```([^\n`]*)\n([\s\S]*?)```/g;
-    let last = 0, mm;
-    while ((mm = fence.exec(text)) !== null) {
-      if (mm.index > last) parts.push({ type: "text", value: text.slice(last, mm.index) });
-      parts.push({ type: "code", lang: (mm[1] || "").trim(), value: mm[2].replace(/\n$/, "") });
-      last = fence.lastIndex;
-    }
-    if (last < text.length) parts.push({ type: "text", value: text.slice(last) });
-
-    parts.forEach((p) => {
-      if (p.type === "code") {
-        frag.appendChild(buildCodeBlock(p.lang, p.value));
-      } else {
-        renderTextBlocks(p.value, frag);
-      }
-    });
+    const text = String(src == null ? "" : src).replace(/\r\n?/g, "\n")
+      // a fence glued to text ("fix this: ```" / "foo();```") gets its own line
+      .replace(/^([^\n`]*[^\n`\s])[ \t]*(```[^\n`]*)$/gm, "$1\n$2");
+    renderBlocks(text.split("\n"), frag, opts, 0, false);
+    if (opts.refs !== false) queueFileRefs(frag);
     return frag;
   }
 
-  function renderTextBlocks(text, frag) {
-    const lines = text.split("\n");
-    let i = 0;
-    let para = [];
-    const flushPara = () => {
-      if (para.length) {
-        const p = document.createElement("p");
-        p.innerHTML = renderInline(para.join("\n"));
-        frag.appendChild(p);
-        para = [];
-      }
-    };
-    while (i < lines.length) {
-      const line = lines[i];
-      // GFM table: a header row (with a pipe) followed by a delimiter row (---|:--:|…)
-      if (line.indexOf("|") >= 0 && i + 1 < lines.length && isTableDelimiter(lines[i + 1])) {
-        flushPara();
-        const headers = splitTableRow(line);
-        const aligns = splitTableRow(lines[i + 1]).map(cellAlign);
-        i += 2;
-        const rows = [];
-        while (i < lines.length && lines[i].trim() !== "" && lines[i].indexOf("|") >= 0) {
-          rows.push(splitTableRow(lines[i]));
-          i++;
-        }
-        frag.appendChild(buildTable(headers, aligns, rows));
-        continue;
-      }
-      const ulMatch = /^\s*[-*+]\s+(.*)$/.exec(line);
-      const olMatch = /^\s*\d+\.\s+(.*)$/.exec(line);
-      if (ulMatch || olMatch) {
-        flushPara();
-        const ordered = !!olMatch;
-        const listEl = document.createElement(ordered ? "ol" : "ul");
-        while (i < lines.length) {
-          const lm = ordered ? /^\s*\d+\.\s+(.*)$/.exec(lines[i]) : /^\s*[-*+]\s+(.*)$/.exec(lines[i]);
-          if (!lm) break;
-          const li = document.createElement("li");
-          li.innerHTML = renderInline(lm[1]);
-          listEl.appendChild(li);
-          i++;
-        }
-        frag.appendChild(listEl);
-        continue;
-      }
-      if (line.trim() === "") { flushPara(); i++; continue; }
-      para.push(line);
+  const RE_FENCE = /^\s*(`{3,}|~{3,})([^`]*)$/;
+  const RE_HEADING = /^ {0,3}(#{1,6})\s+(\S.*?)(?:\s+#+)?\s*$/;
+  const RE_RULE = /^ {0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/;
+  const RE_QUOTE = /^ {0,3}> ?/;
+  const RE_ITEM = /^\s*([-*+]|\d{1,9}[.)])\s+(\S.*)$/;
+  const MD_MAX_DEPTH = 10;
+
+  /** Width of the leading whitespace (a tab reaches to the next multiple of 4). */
+  function indentOf(line) {
+    let n = 0;
+    for (let i = 0; i < line.length; i++) {
+      if (line[i] === " ") n++;
+      else if (line[i] === "\t") n += 4 - (n % 4);
+      else break;
+    }
+    return n;
+  }
+  /** Removes up to n columns of leading whitespace. */
+  function dedent(line, n) {
+    let i = 0, w = 0;
+    while (i < line.length && w < n) {
+      if (line[i] === " ") w++;
+      else if (line[i] === "\t") w += 4 - (w % 4);
+      else break;
       i++;
     }
-    flushPara();
+    return " ".repeat(Math.max(0, w - n)) + line.slice(i);
+  }
+  const closesFence = (line, open) => {
+    const m = RE_FENCE.exec(line);
+    return !!m && !m[2].trim() && m[1][0] === open[0] && m[1].length >= open.length;
+  };
+
+  /** tight = inside a list without blank lines: text goes straight into the item, without paragraph spacing. */
+  function renderBlocks(lines, parent, opts, depth, tight) {
+    let para = [];
+    const flush = () => {
+      if (!para.length) return;
+      const p = document.createElement(tight ? "span" : "p");
+      p.innerHTML = renderInline(para.join("\n"), opts);
+      parent.appendChild(p);
+      para = [];
+    };
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) { flush(); i++; continue; }
+
+      const fence = RE_FENCE.exec(line);
+      if (fence) {
+        flush();
+        const indent = indentOf(line), code = [];
+        for (i++; i < lines.length && !closesFence(lines[i], fence[1]); i++) code.push(dedent(lines[i], indent));
+        i++; // the closing fence (an unclosed one runs to the end: the answer was cut off)
+        parent.appendChild(buildCodeBlock(fence[2].trim(), code.join("\n")));
+        continue;
+      }
+      // GFM table: a header row (with a pipe) followed by a delimiter row (---|:--:|…)
+      if (line.indexOf("|") >= 0 && i + 1 < lines.length && isTableDelimiter(lines[i + 1])) {
+        flush();
+        const headers = splitTableRow(line);
+        const aligns = splitTableRow(lines[i + 1]).map(cellAlign);
+        const rows = [];
+        for (i += 2; i < lines.length && lines[i].trim() !== "" && lines[i].indexOf("|") >= 0; i++) rows.push(splitTableRow(lines[i]));
+        parent.appendChild(buildTable(headers, aligns, rows, opts));
+        continue;
+      }
+      const heading = opts.user ? null : RE_HEADING.exec(line);
+      if (heading) {
+        flush();
+        const h = document.createElement("h" + heading[1].length);
+        h.innerHTML = renderInline(heading[2], opts);
+        parent.appendChild(h);
+        i++;
+        continue;
+      }
+      if (RE_RULE.test(line)) {
+        flush();
+        parent.appendChild(document.createElement("hr"));
+        i++;
+        continue;
+      }
+      if (depth < MD_MAX_DEPTH && RE_QUOTE.test(line)) {
+        flush();
+        const inner = [];
+        for (; i < lines.length && RE_QUOTE.test(lines[i]); i++) inner.push(lines[i].replace(RE_QUOTE, ""));
+        const quote = document.createElement("blockquote");
+        renderBlocks(inner, quote, opts, depth + 1, false);
+        parent.appendChild(quote);
+        continue;
+      }
+      const item = depth < MD_MAX_DEPTH ? RE_ITEM.exec(line) : null;
+      // in the middle of a paragraph only "1." starts a numbered list ("… in\n2024. That …")
+      if (item && !(para.length && /\d/.test(item[1]) && parseInt(item[1], 10) !== 1)) {
+        flush();
+        i = renderList(lines, i, parent, opts, depth);
+        continue;
+      }
+      para.push(line.replace(/^\s+/, ""));
+      i++;
+    }
+    flush();
+  }
+
+  /** Renders the list that starts at line i and returns the line after it. */
+  function renderList(lines, i, parent, opts, depth) {
+    const isOrdered = (m) => /\d/.test(m[1]);
+    const first = RE_ITEM.exec(lines[i]);
+    const ordered = isOrdered(first), base = indentOf(lines[i]);
+    const items = [];
+    let loose = false, gap = false;
+    while (i < lines.length) {
+      const m = RE_ITEM.exec(lines[i]);
+      const indent = indentOf(lines[i]);
+      if (!m || isOrdered(m) !== ordered || Math.abs(indent - base) > 1 || RE_RULE.test(lines[i])) break;
+      if (gap) loose = true;
+      const body = [m[2]], content = indent + m[1].length + 1; // the column the item's text starts at
+      let open = RE_FENCE.exec(m[2]);
+      open = open && open[1];
+      // everything indented below the marker belongs to the item — and a code block started there, however it is indented
+      for (i++; i < lines.length; i++) {
+        const l = lines[i], ind = indentOf(l);
+        if (open) {
+          body.push(dedent(l, Math.min(ind, content)));
+          if (closesFence(l, open)) open = null;
+          continue;
+        }
+        if (!l.trim()) { body.push(""); continue; }
+        if (ind < indent + 2) break;
+        if (body[body.length - 1] === "") loose = true;
+        body.push(dedent(l, Math.min(ind, content)));
+        const f = RE_FENCE.exec(l);
+        open = f && f[1];
+      }
+      gap = false;
+      while (body.length > 1 && body[body.length - 1] === "") { body.pop(); gap = true; }
+      items.push(body);
+    }
+    const list = document.createElement(ordered ? "ol" : "ul");
+    if (ordered && parseInt(first[1], 10) !== 1) list.start = parseInt(first[1], 10);
+    items.forEach((body) => {
+      const li = document.createElement("li");
+      const task = /^\[([ xX])\]\s+/.exec(body[0]);
+      if (task) {
+        body[0] = body[0].slice(task[0].length);
+        li.className = "md-task";
+        li.appendChild(el("span", "md-task-box", task[1] === " " ? "☐" : "☑"));
+      }
+      renderBlocks(body, li, opts, depth + 1, !loose);
+      list.appendChild(li);
+    });
+    parent.appendChild(list);
+    return i;
   }
 
   // GFM table helpers ------------------------------------------------------
@@ -4516,14 +4913,14 @@
     let s = line.trim();
     if (s.startsWith("|")) s = s.slice(1);
     if (s.endsWith("|")) s = s.slice(0, -1);
-    return s.split("|").map((c) => c.trim());
+    return s.split(/(?<!\\)\|/).map((c) => c.replace(/\\\|/g, "|").trim()); // "\|" is a pipe in the text
   }
   function cellAlign(cell) {
     const c = cell.trim();
     const l = c.startsWith(":"), r = c.endsWith(":");
     return l && r ? "center" : r ? "right" : l ? "left" : "";
   }
-  function buildTable(headers, aligns, rows) {
+  function buildTable(headers, aligns, rows, opts) {
     const wrap = el("div", "md-table-wrap");
     const tbl = document.createElement("table");
     tbl.className = "md-table";
@@ -4531,7 +4928,7 @@
     const htr = document.createElement("tr");
     headers.forEach((h, idx) => {
       const th = document.createElement("th");
-      th.innerHTML = renderInline(h);
+      th.innerHTML = renderInline(h, opts);
       if (aligns[idx]) th.style.textAlign = aligns[idx];
       htr.appendChild(th);
     });
@@ -4542,7 +4939,7 @@
       const tr = document.createElement("tr");
       for (let c = 0; c < headers.length; c++) {
         const td = document.createElement("td");
-        td.innerHTML = renderInline(r[c] != null ? r[c] : "");
+        td.innerHTML = renderInline(r[c] != null ? r[c] : "", opts);
         if (aligns[c]) td.style.textAlign = aligns[c];
         tr.appendChild(td);
       }
@@ -4553,31 +4950,144 @@
     return wrap;
   }
 
-  // inline: escape first, then bold/italic/code/links — operate on escaped string
-  function renderInline(raw) {
-    let s = escapeHtml(raw);
-    // inline code (protect content) — capture between backticks
-    const codes = [];
-    s = s.replace(/`([^`]+)`/g, (m, c) => {
-      codes.push(c);
-      return "\u0000CODE" + (codes.length - 1) + "\u0000";
+  // Emphasis marks count only at word boundaries: my_var_name, a*b*c and 5 * 3 * 2 stay as they are.
+  const RE_BOLD = /\*\*(?!\s)([^*]+)(?<!\s)\*\*/g;
+  const RE_ITALIC_STAR = /(?<![\p{L}\p{N}_*])\*(?![\s*])([^*\n]+)(?<!\s)\*(?![\p{L}\p{N}_*])/gu;
+  const RE_ITALIC_LINE = /(?<![\p{L}\p{N}_])_(?![\s_])([^_\n]+)(?<!\s)_(?![\p{L}\p{N}_])/gu;
+
+  // Something that may be a file in the workspace: Core/Foo.cs, Foo.cs:42, C:\repo\Foo.cs#L12 — applied to escaped text.
+  // The host decides whether it exists (queueFileRefs), so this only has to be roughly right.
+  const RE_PATH = new RegExp(
+    "(?<![\\p{L}\\p{N}_@:/\\\\.\\-%~])"
+    + "(?:[A-Za-z]:[\\\\/])?(?:[\\p{L}\\p{N}_.\\-+]+[\\\\/])*[\\p{L}\\p{N}_.\\-+]*\\.[A-Za-z][A-Za-z0-9]{0,9}"
+    + "(?::\\d+(?:[-:]\\d+)?|#L\\d+(?:-L?\\d+)?|\\(\\d+(?:,\\d+)?\\))?"
+    + "(?![\\p{L}\\p{N}_/\\\\])", "gu");
+  const RE_CODE_PATH = /^[^\s\u0000*?|<>{}=;$][^\n\u0000*?|<>{}=;$]*$/; // `Core/Foo.cs:42`, `My Folder/a.txt` (after &…; is undone)
+
+  // inline: escape first, then code/links/bold/italic — operate on the escaped string. Generated tags with
+  // attributes and inline code are parked behind \0N\0 placeholders, so the emphasis regexes never see them
+  // (they used to pair the "_" of a URL with the one in target="_blank" and break the link).
+  function renderInline(raw, opts) {
+    opts = opts || {};
+    const refs = opts.refs !== false;
+    const held = [];
+    const hold = (html) => "\u0000" + (held.push(html) - 1) + "\u0000";
+    let s = escapeHtml(raw).replace(/\u0000/g, "");
+    s = s.replace(/(?<!`)(`+)(?!`)([^\u0000]*?[^`\u0000])\1(?!`)/g, (m, ticks, c) => {
+      const code = ticks.length > 1 ? c.replace(/^ (.*) $/, "$1") : c;
+      const plain = unescapeHtml(code);
+      const isRef = refs && plain.length < 300 && /[\\/.]/.test(plain) && RE_CODE_PATH.test(plain);
+      return hold('<code class="inline"' + (isRef ? ' data-ref="' + code + '"' : "") + ">" + code + "</code>");
     });
-    // links [text](url) — url already escaped; strip quotes from href safety
-    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, t, u) => {
-      const href = u.replace(/&quot;/g, "").replace(/&#39;/g, "");
-      return '<a href="' + href + '" target="_blank" rel="noopener noreferrer">' + t + "</a>";
+    // links [text](url), [text](<path with spaces>) — the target is escaped already; strip quotes for href safety
+    s = s.replace(/\[([^\]]+)\]\((?:&lt;([^\n\u0000]+?)&gt;|([^)\s]+))\)/g, (m, t, spaced, u) => {
+      const target = (spaced || u).replace(/&quot;/g, "").replace(/&#39;/g, spaced ? "&#39;" : "");
+      if (target.indexOf("\u0000") >= 0) return m;
+      if (/^(https?:\/\/|mailto:)/i.test(target))
+        return hold('<a href="' + target + '" target="_blank" rel="noopener noreferrer">') + t + hold("</a>");
+      // any other target keeps the text only; a file in the workspace becomes a link once the host confirms it
+      const isRef = refs && (/^file:/i.test(target) || !/^[a-z][a-z0-9+.-]+:/i.test(target)) && target[0] !== "#";
+      return hold('<span title="' + target + '"' + (isRef ? ' data-link="1" data-ref="' + target + '"' : "") + ">")
+        + t + hold("</span>");
     });
-    // bold **text**
-    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    // italic *text* or _text_
-    s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
-    s = s.replace(/(^|[^_])_([^_\n]+)_/g, "$1<em>$2</em>");
-    // restore inline code
-    s = s.replace(/\u0000CODE(\d+)\u0000/g, (m, idx) => {
-      return '<code class="inline">' + codes[Number(idx)] + "</code>";
-    });
+    if (refs) s = s.replace(RE_PATH, (m) => hold('<span data-ref="' + m + '">' + m + "</span>"));
+    s = s.replace(RE_BOLD, "<strong>$1</strong>")
+      .replace(RE_ITALIC_STAR, "<em>$1</em>")
+      .replace(RE_ITALIC_LINE, "<em>$1</em>");
+    // line breaks: every one in a prompt; in an answer only a hard one ("  " or "\" at the end of the line)
+    s = opts.user ? s.replace(/\n/g, "<br>") : s.replace(/(?: {2,}|\\)\n/g, "<br>");
+    // a label can contain held code, which is inserted after its link tag → resolve until none is left
+    for (let n = 0; n < 3 && s.indexOf("\u0000") >= 0; n++) s = s.replace(/\u0000(\d+)\u0000/g, (m, idx) => held[Number(idx)]);
     return s;
   }
+
+  function unescapeHtml(s) {
+    return s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+  }
+
+  // ---- file links: "Core/Foo.cs:42" in an answer opens in the editor --------------------------------------------
+  // The page only collects candidates ([data-ref]); the host checks which exist (files.resolve → files.resolved) and
+  // only those become links. What is missing is asked for once more when the turn ends — Claude names a file before it
+  // creates it.
+  const fileRefs = {
+    cwd: null, hits: new Map(), // text → { path, line, column, isDir }, valid for one workspace
+    queue: [], timer: 0, seq: 0,
+    asked: new Map(),           // request id → elements
+    missing: [],                // elements without a hit so far (this turn)
+  };
+
+  function queueFileRefs(root) {
+    const els = root.querySelectorAll("[data-ref]");
+    if (!els.length) return;
+    if (fileRefs.cwd !== state.cwd) { fileRefs.cwd = state.cwd; fileRefs.hits.clear(); fileRefs.missing = []; }
+    Array.prototype.forEach.call(els, (node) => {
+      const hit = fileRefs.hits.get(fileRefText(node));
+      if (hit) linkFileRef(node, hit); else fileRefs.queue.push(node);
+    });
+    if (fileRefs.queue.length && !fileRefs.timer) fileRefs.timer = setTimeout(() => askFileRefs(false), 40);
+  }
+
+  function fileRefText(node) {
+    const ref = node.dataset.ref;
+    if (!node.dataset.link || ref.indexOf("%") < 0) return ref;
+    try { return decodeURIComponent(ref); } catch (e) { return ref; }
+  }
+
+  function askFileRefs(refresh) {
+    fileRefs.timer = 0;
+    const nodes = fileRefs.queue;
+    fileRefs.queue = [];
+    for (let i = 0; i < nodes.length; i += 400) {
+      const chunk = nodes.slice(i, i + 400);
+      const id = ++fileRefs.seq;
+      fileRefs.asked.set(id, chunk);
+      post("files.resolve", { id, refresh, refs: Array.from(new Set(chunk.map(fileRefText))) });
+    }
+  }
+
+  function onFilesResolved(m) {
+    const nodes = fileRefs.asked.get(m.id) || [];
+    fileRefs.asked.delete(m.id);
+    const hits = m.hits || {};
+    nodes.forEach((node) => {
+      const text = fileRefText(node);
+      const hit = Object.prototype.hasOwnProperty.call(hits, text) ? hits[text] : null;
+      if (hit) { fileRefs.hits.set(text, hit); linkFileRef(node, hit); }
+      else if (node.isConnected && !node.dataset.asked) fileRefs.missing.push(node);
+    });
+    if (fileRefs.missing.length > 500) fileRefs.missing.splice(0, fileRefs.missing.length - 500);
+  }
+
+  function retryMissingFileRefs() {
+    const nodes = fileRefs.missing.filter((n) => n.isConnected);
+    fileRefs.missing = [];
+    if (!nodes.length) return;
+    nodes.forEach((n) => { n.dataset.asked = "1"; });
+    fileRefs.queue = fileRefs.queue.concat(nodes);
+    askFileRefs(true);
+  }
+
+  function linkFileRef(node, hit) {
+    if (node.parentElement && node.parentElement.closest("a, .file-link")) return; // the label of a link
+    node.classList.add("file-link");
+    node.setAttribute("role", "link");
+    node.tabIndex = 0;
+    node.title = hit.path + (hit.line ? ":" + hit.line : "") + (hit.isDir ? "\nOpen the folder" : "\nOpen in Visual Studio");
+    node.fileHit = hit;
+  }
+
+  function openFileLink(ev) {
+    const link = ev.target.closest ? ev.target.closest(".file-link") : null;
+    if (!link || !link.fileHit) return;
+    if (ev.type === "keydown" && ev.key !== "Enter") return;
+    if (ev.type === "click" && String(window.getSelection())) return; // selecting text is no click
+    ev.preventDefault();
+    ev.stopPropagation(); // the card around it stays as it is
+    const hit = link.fileHit;
+    post("editor.openFile", { path: hit.path, line: hit.line || 0, column: hit.column || 0 });
+  }
+  document.addEventListener("click", openFileLink, true);
+  document.addEventListener("keydown", openFileLink, true);
 
   function buildCodeBlock(lang, code) {
     const block = el("div", "code-block");
@@ -4719,6 +5229,7 @@
   function iconStop() { return svg('<rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor"/>', { width: 13, height: 13 }); }
   function iconStopped() { return svg('<rect x="6.5" y="6.5" width="11" height="11" rx="2"/>', { class: "status-stopped", width: 14, height: 14, "stroke-width": 2.2 }); }
   function iconTrash() { return svg('<path d="M4 7h16M9 7V5a1 1 0 011-1h4a1 1 0 011 1v2M6 7l1 13a1 1 0 001 1h8a1 1 0 001-1l1-13"/>', { width: 14, height: 14, "stroke-width": 1.8 }); }
+  function iconArchive() { return svg('<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/>', { width: 14, height: 14, "stroke-width": 1.8 }); }
   // two offset sheets — the conventional "copy" glyph
   function iconCopy() { return svg('<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M14 5.5A1.5 1.5 0 0012.5 4H6a2 2 0 00-2 2v6.5A1.5 1.5 0 005.5 14"/>', { width: 13, height: 13 }); }
   // counter-clockwise arrow — "rewind to here"
@@ -4753,20 +5264,43 @@
   // -------------------------------------------------------------------------
   // Auto-scroll (§5.2 / §7)
   // -------------------------------------------------------------------------
-  function isNearBottom() {
-    if (!isActiveTab()) return T.atBottom;
+  // tab.atBottom = "the view follows the conversation". Kept as a flag instead of being measured when content
+  // arrives: a viewport that just got smaller (longer prompt, a bar above the composer, tool window resized) is
+  // off the bottom although nobody scrolled. Only scrolling — or content that changed by itself — updates it.
+  let viewHeight = transcript.clientHeight, viewWidth = transcript.offsetWidth; // as of the last resize callback
+  let lastScrollTop = 0;
+  function measureAtBottom() {
     return transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 40;
   }
-  function scrollToBottom(force) {
-    if (!isActiveTab()) { T.atBottom = true; return; } // applied when the tab is shown again
+  /** Takes over a scroll of the user into the flag (the scroll event itself can still be pending). */
+  function syncPinned() {
+    const up = transcript.scrollTop < lastScrollTop - 1;
+    lastScrollTop = transcript.scrollTop;
+    // the viewport changed but onTranscriptResize did not run yet: leave the decision to that one, unless the
+    // user really scrolled up
+    if (up || (transcript.clientHeight === viewHeight && transcript.offsetWidth === viewWidth))
+      activeTab.atBottom = measureAtBottom();
+  }
+  function isNearBottom() {
+    if (isActiveTab() && transcript.scrollTop !== lastScrollTop) syncPinned();
+    return T.atBottom;
+  }
+  function pinToBottom() {
     transcript.scrollTop = transcript.scrollHeight;
+    lastScrollTop = transcript.scrollTop;
+  }
+  function scrollToBottom(force) {
+    T.atBottom = true;
+    if (!isActiveTab()) return; // applied when the tab is shown again
+    pinToBottom();
     showJumpPill(false);
     // re-pin after layout settles (markdown re-render, code highlight, fonts, table reflow,
     // or the working rocket being added/removed can change height in the same frame)
     const tab = T;
     requestAnimationFrame(() => {
       if (tab !== activeTab) return; // switched away in the meantime
-      transcript.scrollTop = transcript.scrollHeight;
+      tab.atBottom = true;
+      pinToBottom();
       showJumpPill(false);
     });
   }
@@ -4775,9 +5309,300 @@
   /// The pill's visibility is a pure function of scroll position: it is there whenever the view is not
   /// at the bottom, whether or not anything new arrived. (It used to be shown ONLY by appendNode, so
   /// scrolling up by hand never revealed it and it vanished for good once the turn went quiet.)
-  function updateJumpPill() { if (isActiveTab()) showJumpPill(!isNearBottom()); }
+  function updateJumpPill() {
+    if (!isActiveTab()) return;
+    showJumpPill(!measureAtBottom());
+    updateApprovalPill();
+  }
 
-  transcript.addEventListener("scroll", updateJumpPill);
+  // ---- open approvals: a pill while one is out of view, Ctrl+. to go there, single keys to answer ----------------
+  // The keys work only after jumping to the card (.key-focus) — never while typing, and a click on a card does not
+  // turn them on: an "a" must not approve anything by accident.
+  const approvalPill = el("button", "jump-pill approval-pill");
+  approvalPill.type = "button";
+  approvalPill.hidden = true;
+  approvalPill.title = "Go to it (Ctrl+.)";
+  approvalPill.addEventListener("click", () => goToApproval());
+  jumpPill.parentNode.appendChild(approvalPill);
+
+  function openApprovals(tab) {
+    return Array.prototype.slice.call(tab.inner.querySelectorAll(
+      ".perm-card:not(.decided):not(.expired), .q-card:not(.answered)"));
+  }
+
+  function updateApprovalPill() {
+    const cards = activeTab && activeTab.pendingPermissions.size ? openApprovals(activeTab) : [];
+    const view = transcript.getBoundingClientRect();
+    const hidden = cards.filter((card) => {
+      const buttons = (card.querySelector(".perm-actions, .q-actions") || card).getBoundingClientRect();
+      return buttons.bottom > view.bottom + 4 || buttons.top < view.top - 4;
+    });
+    approvalPill.hidden = !hidden.length;
+    if (hidden.length) approvalPill.textContent = hidden.length === 1 ? "Claude needs your answer" : hidden.length + " answers needed";
+  }
+
+  function goToApproval() {
+    let cards = openApprovals(activeTab);
+    if (!cards.length) {
+      const other = tabs.find((tab) => tab !== activeTab && openApprovals(tab).length);
+      if (!other) return;
+      selectTab(other);
+      cards = openApprovals(other);
+    }
+    const at = cards.findIndex((card) => card.contains(document.activeElement));
+    focusApproval(cards[(at + 1) % cards.length]); // again = the next one
+  }
+
+  function focusApproval(card) {
+    card.scrollIntoView({ block: card.offsetHeight < transcript.clientHeight ? "center" : "end" });
+    if (card.classList.contains("q-card")) {
+      const first = card.querySelector("button:not(:disabled), input, textarea");
+      if (first) first.focus({ preventScroll: true });
+      return;
+    }
+    if (!card.querySelector(".perm-keys")) {
+      const has = (key) => card.querySelector('.perm-actions [data-key="' + key + '"]');
+      card.appendChild(el("div", "perm-keys", [has("a") && "A " + has("a").textContent.toLowerCase(), has("A") && "Shift+A always",
+        has("o") && "O open in editor", has("r") && "R reject", has("w") && "W reject with a reason", "Esc back"].filter(Boolean).join(" · ")));
+    }
+    card.classList.add("key-focus");
+    card.tabIndex = -1;
+    card.focus({ preventScroll: true });
+    const leave = (e) => {
+      if (card.contains(e.relatedTarget)) return;
+      card.removeEventListener("focusout", leave);
+      card.classList.remove("key-focus");
+      card.removeAttribute("tabindex");
+    };
+    card.addEventListener("focusout", leave);
+  }
+
+  document.addEventListener("keydown", (e) => {
+    if (openModalEl || e.repeat) return;
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key === ".") { e.preventDefault(); goToApproval(); return; }
+    const step = e.ctrlKey && !e.shiftKey && !e.altKey ? (e.key === "PageDown" ? 1 : e.key === "PageUp" ? -1 : 0) : 0;
+    const digit = e.altKey && !e.ctrlKey && !e.shiftKey ? /^Digit([0-9])$/.exec(e.code) : null;
+    if (step || digit) {
+      e.preventDefault();
+      const shown = visibleTabs();
+      selectTab(step ? shown[(shown.indexOf(activeTab) + step + shown.length) % shown.length] : shown[(Number(digit[1]) + 9) % 10]); // 0 = the tenth
+      return;
+    }
+    const card = e.target.closest ? e.target.closest(".perm-card.key-focus") : null;
+    if (!card || e.ctrlKey || e.altKey || e.metaKey || /^(INPUT|TEXTAREA)$/.test(e.target.tagName)) return;
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); input.focus(); return; }
+    if (e.key.length !== 1) return;
+    const btn = card.querySelector('.perm-actions [data-key="' + cssEscape(e.key) + '"]');
+    if (!btn) return;
+    e.preventDefault();
+    const tab = activeTab;
+    btn.click();
+    if (!card.classList.contains("decided") || activeTab !== tab) return; // a popover or the editor opened
+    const next = openApprovals(tab)[0];
+    if (next) focusApproval(next); else input.focus();
+  }, true);
+
+  function onTranscriptScroll() {
+    syncPinned();
+    updateJumpPill();
+  }
+  function onTranscriptResize() {
+    const viewChanged = transcript.clientHeight !== viewHeight || transcript.offsetWidth !== viewWidth;
+    viewHeight = transcript.clientHeight;
+    viewWidth = transcript.offsetWidth;
+    if (!activeTab) return;
+    if (viewChanged && activeTab.atBottom) pinToBottom();
+    else activeTab.atBottom = measureAtBottom(); // content only (e.g. the user expanded a card): don't move the view
+    updateJumpPill();
+  }
+
+  // -------------------------------------------------------------------------
+  // Find in chat (Ctrl+F) — replaces the browser's find bar: that one is a window of its own, and inside Visual Studio
+  // it kept the keyboard for good once you clicked elsewhere while it was open. This one is part of the page.
+  // Marks matches with the CSS Custom Highlight API, so the transcript's DOM stays untouched while it streams.
+  // Searches what is visible, like the browser does: the content of collapsed cards is not found.
+  // -------------------------------------------------------------------------
+  const findBar = $("find-bar");
+  const findInput = $("find-input");
+  const findCount = $("find-count");
+  const FIND_MAX = 5000;
+  const FIND_BLOCKS = "p,li,pre,div,td,th,h1,h2,h3,h4,h5,h6,blockquote,summary,button,ul,ol,table";
+  const findObserver = new MutationObserver(() => {
+    // the transcript changed (streaming, a card folded, another chat loaded) — not on every token
+    if (!find.timer) find.timer = setTimeout(() => { find.timer = null; if (find.open) refreshFind(); }, 400);
+  });
+
+  function openFind() {
+    closeAllOverlays();
+    const sel = String(window.getSelection() || "").trim();
+    if (sel && sel.length <= 100 && !/[\r\n]/.test(sel)) findInput.value = sel;
+    if (!find.open) {
+      find.open = true;
+      findBar.hidden = false;
+      findObserver.observe(transcript, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["class", "hidden", "open"] });
+    }
+    findInput.focus();
+    findInput.select();
+    search();
+  }
+
+  function closeFind() {
+    if (!find.open) return;
+    const hadFocus = findBar.contains(document.activeElement);
+    find.open = false;
+    findBar.hidden = true;
+    findObserver.disconnect();
+    clearTimeout(find.timer);
+    find.timer = null;
+    find.matches = [];
+    find.at = -1;
+    paintFind();
+    if (hadFocus) (input.disabled ? transcript : input).focus({ preventScroll: true });
+  }
+
+  /** The matches of the query as Ranges, in document order. Text is joined across inline elements (syntax colors, bold). */
+  function collectMatches(query) {
+    const ranges = [];
+    if (!query.trim() || !activeTab) return ranges;
+    const parts = []; // { node, start }
+    let text = "";
+    let block = null;
+    const visible = new Map();
+    const walker = document.createTreeWalker(activeTab.inner, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+      acceptNode: (n) => n.nodeType === 3 ? NodeFilter.FILTER_ACCEPT
+        : n.tagName === "BR" ? NodeFilter.FILTER_ACCEPT
+        : /^(svg|TEXTAREA|SCRIPT|STYLE)$/.test(n.tagName) || n.hidden ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP,
+    });
+    while (walker.nextNode()) {
+      const n = walker.currentNode;
+      if (n.nodeType !== 3) { text += "\n"; continue; }
+      if (!n.data) continue;
+      const parent = n.parentElement;
+      let info = visible.get(parent);
+      if (!info) {
+        info = { shown: parent.checkVisibility({ opacityProperty: true, visibilityProperty: true }), block: parent.closest(FIND_BLOCKS) };
+        visible.set(parent, info);
+      }
+      if (!info.shown) continue;
+      if (info.block !== block) { text += "\n"; block = info.block; } // no match across paragraphs
+      parts.push({ node: n, start: text.length });
+      text += n.data;
+    }
+    const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/[ \u00a0]+/g, "[ \\u00a0\\t]+"), "gi");
+    let p = 0;
+    const partAt = (pos) => { while (p + 1 < parts.length && parts[p + 1].start <= pos) p++; return parts[p]; };
+    for (let m; ranges.length < FIND_MAX && (m = pattern.exec(text));) {
+      const from = partAt(m.index);
+      const to = partAt(m.index + m[0].length - 1);
+      const range = document.createRange();
+      range.setStart(from.node, m.index - from.start);
+      range.setEnd(to.node, m.index + m[0].length - to.start);
+      ranges.push(range);
+    }
+    return ranges;
+  }
+
+  /** The query changed: go to the first match from where the user is looking (or from the current match) on. */
+  function search() {
+    const current = find.matches[find.at];
+    const from = current && current.startContainer.isConnected && !current.collapsed
+      ? current.getBoundingClientRect().top : transcript.getBoundingClientRect().top;
+    find.matches = collectMatches(findInput.value);
+    let lo = 0, hi = find.matches.length; // matches are in reading order → binary search instead of measuring all
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (find.matches[mid].getBoundingClientRect().top < from - 1) lo = mid + 1; else hi = mid;
+    }
+    find.at = Math.min(lo, find.matches.length - 1);
+    paintFind();
+    revealMatch();
+  }
+
+  /** The transcript changed under the search: same query, same match, and the view stays where it is. */
+  function refreshFind() {
+    const current = find.matches[find.at];
+    const node = current && current.startContainer, offset = current && current.startOffset;
+    find.matches = collectMatches(findInput.value);
+    const same = current ? find.matches.findIndex((r) => r.startContainer === node && r.startOffset === offset) : -1;
+    find.at = same >= 0 ? same : Math.min(Math.max(find.at, 0), find.matches.length - 1);
+    paintFind();
+  }
+
+  function stepFind(step) {
+    if (!find.open) { openFind(); return; }
+    if (find.timer) { clearTimeout(find.timer); find.timer = null; refreshFind(); }
+    const n = find.matches.length;
+    if (!n) return;
+    find.at = (find.at + step + n) % n;
+    paintFind();
+    revealMatch();
+  }
+
+  function paintFind() {
+    const n = find.matches.length;
+    const query = find.open && !!findInput.value.trim();
+    findCount.textContent = !query ? "" : n ? (find.at + 1) + "/" + n + (n >= FIND_MAX ? "+" : "") : "No results";
+    findCount.classList.toggle("none", query && !n);
+    $("find-prev").disabled = $("find-next").disabled = !n;
+    if (!window.Highlight || !CSS.highlights) return;
+    CSS.highlights.delete("chat-find");
+    CSS.highlights.delete("chat-find-current");
+    if (!n) return;
+    CSS.highlights.set("chat-find", new Highlight(...find.matches));
+    const current = new Highlight(find.matches[find.at]);
+    current.priority = 1;
+    CSS.highlights.set("chat-find-current", current);
+  }
+
+  /** Scrolls the current match into view — also inside a card that scrolls itself. */
+  function revealMatch() {
+    const range = find.matches[find.at];
+    if (!range) return;
+    for (let box = range.startContainer.parentElement; box; box = box.parentElement) {
+      const scrolls = box === transcript || (box !== activeTab.inner && (box.scrollHeight > box.clientHeight + 1 || box.scrollWidth > box.clientWidth + 1)
+        && /auto|scroll/.test(getComputedStyle(box).overflow));
+      if (scrolls) {
+        const r = range.getBoundingClientRect(), b = box.getBoundingClientRect();
+        // the bar covers the top right corner of the transcript
+        const top = b.top + (box === transcript ? 56 : 4);
+        if (r.top < top || r.bottom > b.bottom - 8) box.scrollTop += (r.top + r.bottom) / 2 - (b.top + b.bottom) / 2;
+        if (r.left < b.left || r.right > b.right) box.scrollLeft += (r.left + r.right) / 2 - (b.left + b.right) / 2;
+      }
+      if (box === transcript) break;
+    }
+  }
+
+  findInput.addEventListener("input", search);
+  findInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); stepFind(e.shiftKey ? -1 : 1); }
+  });
+  $("find-prev").addEventListener("click", () => stepFind(-1));
+  $("find-next").addEventListener("click", () => stepFind(1));
+  $("find-close").addEventListener("click", closeFind);
+  // a click on a button leaves the caret in the field
+  findBar.addEventListener("mousedown", (e) => { if (e.target !== findInput) e.preventDefault(); });
+
+  // Always taken from the browser (Ctrl+F, F3, Ctrl+G would open its own bar) — also where there is nothing to search.
+  window.addEventListener("keydown", (e) => {
+    const ctrl = e.ctrlKey && !e.altKey && !e.metaKey;
+    const key = e.key.toLowerCase();
+    const opens = ctrl && !e.shiftKey && key === "f";
+    const steps = (key === "f3" && !e.ctrlKey && !e.altKey) || (ctrl && key === "g");
+    const covered = !!openModalEl || !!loginUi || !!lightboxEl || !!document.querySelector(".manage-sheet");
+    if (opens || steps) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (covered) return;
+      if (opens) openFind(); else stepFind(e.shiftKey ? -1 : 1);
+    } else if (key === "escape" && find.open && !covered
+        && (findBar.contains(e.target) || !(openOverlay || slashAutocompleteOpen || atAutoOpen))) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeFind(); // from anywhere: the bar never holds on to anything
+    }
+  }, true);
+
+  transcript.addEventListener("scroll", onTranscriptScroll);
   jumpPill.addEventListener("click", () => scrollToBottom(true));
 
   // Scroll events alone are not enough: the transcript can grow or shrink with no scroll at all —
@@ -4786,7 +5611,7 @@
   // Both can move the view off (or back to) the bottom silently. `.jump-pill` is position:absolute,
   // so toggling it cannot resize the observed elements → no observer feedback loop.
   if (window.ResizeObserver) {
-    jumpPillRo = new ResizeObserver(updateJumpPill);
+    jumpPillRo = new ResizeObserver(onTranscriptResize);
     tabs.forEach((tab) => jumpPillRo.observe(tab.inner)); // content height (new tabs observe theirs in createTab)
     jumpPillRo.observe(transcript);      // viewport height
   }
@@ -4810,32 +5635,21 @@
   function canSend() {
     // A pending post-turn edit review no longer blocks the next prompt: the host keeps collecting the
     // changes of the following turns into the same list (cumulative against the first baseline).
-    if (state.remoteActive) return hasPromptContent() && remoteCanPrompt() && !T.remoteSend;
+    if (state.remoteActive) return hasPromptContent() && remoteCanPrompt() && !T.remoteSend && !remoteSlashLocked();
     return hasPromptContent() && !isTurnActive();
   }
   /** The remote session takes prompts from the panel (background variant — remote.state canPrompt). */
   function remoteCanPrompt() { return !!(state.remoteActive && T.remoteMsg && T.remoteMsg.canPrompt); }
+  /** Remote Control is active and the composer holds a slash command: those act on the local session, so they are
+      locked like the "/" button (the text stays in the input). */
+  function remoteSlashLocked() { return !!(state.remoteActive && slashMatches(composerText()).length); }
   function canQueue() {
     return hasPromptContent() && !state.remoteActive && isTurnActive() && !state.queued;
   }
-  // A pending post-turn edit review still blocks what would drop it (new chat, start remote control).
-  function isBlocked() {
-    return isTurnActive() || state.turnReview.files.length > 0;
-  }
   function updateTurnLocks() {
     if (!isActiveTab()) return;
-    const blocked = isBlocked();
     // while a turn runs, Claude may be editing the very files under review — no Keep/Discard/Finish then
     turnReviewEl.classList.toggle("locked", isTurnActive());
-    $("btn-new").disabled = blocked || state.remoteActive;
-    // Remote Control runs in one tab at a time; during a turn it can be armed (starts when the turn ends)
-    // (a pending end-of-turn review is kept as it is when remote control starts)
-    btnRemote.disabled = tabs.some((x) => x !== activeTab && (x.remoteActive || (x.remoteMsg && x.remoteMsg.state === "pending")));
-    // The history button stays clickable while blocked — the dropdown opens, but loading a session
-    // is disabled inside it (delete stays available). renderHistoryList reflects the current state,
-    // so refresh it if it's open.
-    if (historyPanelEl && openOverlay && openOverlay.el === historyPanelEl)
-      post("session.listRequest", {});
   }
   // The send button has three faces: Send (idle), Queue (a turn runs — the prompt waits for its end) and
   // ✕ (a prompt is queued — click to take it back). Stop lives in the working indicator in the transcript.
@@ -4844,6 +5658,7 @@
     if (!isActiveTab()) return;
     if (state.remoteActive) { updateRemoteSendFace(); return; }
     queueHint.textContent = QUEUE_HINT_TEXT;
+    queueHint.title = QUEUE_HINT_TITLE;
     input.placeholder = T.promptSuggestion ? "" : defaultPlaceholder;
     input.readOnly = !!state.queued; // a remote prompt may have left it read-only
     composer.classList.toggle("queued", !!state.queued);
@@ -4911,6 +5726,7 @@
   function sendPrompt() {
     if (!canSend()) return;
     if (state.remoteActive) { sendRemotePrompt(); return; }
+    if (composerSlash()) { sendSlashFromComposer(); return; }
     collapseRewoundRuns(false); // the conversation moves on → fold away what a rewind discarded
     const text = composerText();
     const attachments = state.attachments.slice();
@@ -4939,6 +5755,20 @@
     updateSendEnabled();
   }
 
+  // A slash command picked while a turn runs waits in the composer like a queued prompt. Enter / the end of the turn
+  // then runs it (slash.run) instead of sending its text as a prompt — as long as the text is still that command.
+  function composerSlash() {
+    return T.slashCommand && composerText().trim() === T.slashCommand ? T.slashCommand : "";
+  }
+  function sendSlashFromComposer() {
+    const command = T.slashCommand;
+    T.slashCommand = "";
+    if (isActiveTab()) { input.value = ""; autoGrow(); }
+    else T.composer = null;
+    post("slash.run", { command });
+    updateSendEnabled();
+  }
+
   // Two tabs work in the same workspace at once: they can change the same files — say so once per window.
   let parallelHintShown = false;
   function maybeHintParallelTurns() {
@@ -4946,7 +5776,7 @@
     parallelHintShown = true;
     showNotify({
       level: "info",
-      message: "Another tab is working in this workspace too — both sessions can change the same files.",
+      message: "Another chat is working in this workspace, too — both can change the same files.",
       autoClose: 8000,
     });
   }
@@ -4966,7 +5796,7 @@
       T.remoteSend = s;
     } else {
       T.remoteSend = null;
-      if (s === "sent") {
+      if (s === "sent" && !m.held) { // held: sent earlier as a normal prompt, the input is the next one already
         state.attachments = [];
         if (isActiveTab()) { input.value = ""; renderAttachments(); autoGrow(); }
         else if (T.composer) T.composer = null;
@@ -4984,12 +5814,14 @@
     sendBtn.classList.remove("queue");
     sendBtn.classList.toggle("unqueue", pending === "queued");
     sendBtn.disabled = pending === "queued" ? false : !canSend();
-    const title = pending === "queued" ? "Take the waiting prompt back (Esc)"
+    const slashLocked = !pending && remoteSlashLocked();
+    const title = slashLocked ? REMOTE_SLASH_HINT : pending === "queued" ? "Take the waiting prompt back (Esc)"
       : can ? "Send to the remote session" : "Remote control is active";
     sendBtn.title = title;
     sendBtn.setAttribute("aria-label", title);
-    queueHint.hidden = !pending;
-    queueHint.textContent = pending === "queued"
+    queueHint.hidden = !pending && !slashLocked;
+    queueHint.title = slashLocked ? REMOTE_SLASH_HINT : QUEUE_HINT_TITLE;
+    queueHint.textContent = slashLocked ? "No slash commands during Remote Control" : pending === "queued"
       ? "Waiting · goes to the remote session when Claude is done there"
       : "Sending to the remote session…";
     if (can && !input.value && !T.promptSuggestion) input.placeholder = "Message the remote session…";
@@ -5657,21 +6489,22 @@
     modal.appendChild(actions);
     backdrop.appendChild(modal);
     backdrop.addEventListener("mousedown", (e) => { if (e.target === backdrop) closeModal(); });
-    modal.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); closeModal(); } });
+    modal.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeModal(); } });
     overlayLayer.appendChild(backdrop);
     openModalEl = backdrop;
-    confirm.focus(); // Enter activates the focused confirm button
+    (opts.focusCancel ? cancel : confirm).focus(); // Enter activates the focused button
   }
 
-  /** Trash button in the history list → confirm, then ask the host to delete the session. */
-  function confirmDeleteSession(s) {
-    const name = (s.title || "Untitled");
+  /** Trash button in the archive → confirm, then the host deletes the chat everywhere. */
+  function confirmDeleteChat(s) {
+    const back = chatsPanel.query;
     openConfirmModal({
-      title: "Delete session",
-      message: "Delete “" + name + "”? This permanently removes it from the chat history.",
+      title: "Delete this chat for good?",
+      message: "“" + (s.title || "Untitled") + "” and its checkpoints are deleted, and so is Claude Code's own copy: it cannot be continued with “claude --resume” in a terminal either.",
       confirmLabel: "Delete",
       danger: true,
-      onConfirm: () => post("session.delete", { sessionId: s.id }),
+      focusCancel: true,
+      onConfirm: () => { post("archive.delete", { sessionId: s.id }); openChatsPanel("archive", back); },
     });
   }
 
@@ -5682,13 +6515,11 @@
   // (now-advanced) conversation. Host contract: remote.state { state, inTerminal, message }.
   // -------------------------------------------------------------------------
 
-  /** Locks everything except the remote panel: header actions (rename, history,
-      new chat) and the composer controls (+, /, Model·Mode, attachment chips). */
+  /** Locks this chat's composer controls (+, /, Model·Mode, attachment chips); the other chats stay usable. */
   // canPrompt (background remote session): the composer, attachments and the active-file chip stay usable — prompts
-  // go into the remote session. Rename / history / new chat / slash commands / Model · Mode belong to the local
-  // session and stay locked either way.
+  // go into the remote session. Slash commands / Model · Mode belong to the local session and stay locked either way.
   function setRemoteLocked(locked, canPrompt) {
-    [$("btn-history"), $("btn-new"), $("btn-slash"), modelModeBtn].forEach((b) => { if (b) b.disabled = locked; });
+    [$("btn-slash"), modelModeBtn].forEach((b) => { if (b) b.disabled = locked; });
     const composerLocked = locked && !canPrompt;
     [$("btn-plus"), activeFileChip].forEach((b) => { if (b) b.disabled = composerLocked; });
     input.disabled = composerLocked;
@@ -5702,6 +6533,7 @@
       T.remoteMsg = m;
       renderRemoteChrome();
       updateTurnLocks();
+      renderTabStrip();
       return;
     }
     if (s === "stopped") {
@@ -5711,6 +6543,7 @@
       renderRemoteChrome();
       if (wasPending) updateTurnLocks(); // cancelled before it started — the turn (if any) goes on
       else applyStatus("ready");
+      renderTabStrip();
       return;
     }
 
@@ -5721,19 +6554,32 @@
     if (!wasActive && isActiveTab()) closeAllOverlays(); // not on every status poll
     renderRemoteChrome();
     applyStatus("remote", m.activity === "busy" ? "Remote: Claude is working…" : "Remote control active");
+    renderTabStrip();
   }
 
-  /** The Remote Control panel + composer lock of the active tab (the panel shows only on the tab running it). */
+  /** The one link + QR code element shows the active tab's session; without a link the next one draws its own code. */
+  function setRemoteLink(url) {
+    remoteLink.hidden = !url;
+    btnRemoteCopy.hidden = !url;
+    if (!url) {
+      remoteLink.removeAttribute("href");
+      remoteQr.hidden = true;
+    } else if (remoteLink.getAttribute("href") !== url) {
+      remoteLink.href = url;
+      remoteLink.textContent = url.replace(/^https:\/\//, "");
+      drawQr(remoteQr, url);
+    }
+  }
+
+  /** The Remote Control panel + composer lock of the active tab. Several tabs can run it; each shows its own. */
   function renderRemoteChrome() {
     if (!isActiveTab()) return;
     const m = T.remoteMsg;
+    if (!m) T.remoteFolded = false; // the next session shows its code
+    remotePanel.classList.toggle("min", !!T.remoteFolded);
     if (!m) {
       remotePanel.hidden = true;
-      remotePanel.classList.remove("min");
-      remoteLink.removeAttribute("href"); // the next session draws its own code
-      remoteLink.hidden = true;
-      remoteQr.hidden = true;
-      btnRemote.classList.remove("active");
+      setRemoteLink("");
       setRemoteLocked(false);
       btnRemoteEnd.disabled = false;
       T.remoteSend = null;
@@ -5743,11 +6589,8 @@
     const s = m.state || "";
     if (s === "pending") {
       remotePanel.hidden = false;
-      btnRemote.classList.add("active");
       setRemoteLocked(false);
-      remoteLink.hidden = true;
-      btnRemoteCopy.hidden = true;
-      remoteQr.hidden = true;
+      setRemoteLink("");
       btnRemoteTerminal.hidden = true;
       remoteActivity.hidden = true;
       remoteStatus.classList.remove("error");
@@ -5757,22 +6600,13 @@
       return;
     }
     remotePanel.hidden = false; // a banner above the transcript — the conversation below stays visible
-    btnRemote.classList.add("active");
     setRemoteLocked(true, !!m.canPrompt);
     btnRemoteEnd.disabled = false;
     remoteStatus.classList.toggle("error", s === "error");
     btnRemoteEnd.textContent = s === "error" ? "Close" : "End remote session";
 
     // link → QR code + copy (background session only; the console shows its own)
-    const url = m.url || "";
-    remoteLink.hidden = !url;
-    btnRemoteCopy.hidden = !url;
-    if (!url) remoteQr.hidden = true;
-    if (url && remoteLink.href !== url) {
-      remoteLink.href = url;
-      remoteLink.textContent = url.replace(/^https:\/\//, "");
-      drawQr(remoteQr, url);
-    }
+    setRemoteLink(m.url || "");
     btnRemoteTerminal.hidden = !m.canOpenTerminal;
     remoteActivity.hidden = !m.activity;
     remoteActivity.textContent = m.activity === "busy" ? "· working…" : m.activity === "idle" ? "· waiting" : "";
@@ -5819,17 +6653,21 @@
   });
   btnRemoteTerminal.addEventListener("click", () => post("remote.openTerminal", {}));
   // the head folds the code away (kept across status polls); its buttons don't fold
-  $("remote-head").addEventListener("click", () => remotePanel.classList.toggle("min"));
+  function toggleRemoteFold() { activeTab.remoteFolded = remotePanel.classList.toggle("min"); }
+  $("remote-head").addEventListener("click", toggleRemoteFold);
   remotePanel.querySelector(".remote-actions").addEventListener("click", (e) => e.stopPropagation());
 
-  btnRemote.addEventListener("click", () => {
-    if (state.remoteActive || (T.remoteMsg && T.remoteMsg.state === "pending")) return;
+  /** The broadcast icon of a tab: starts Remote Control there; while it is on, shows the tab / folds its panel. */
+  function onTabRemoteClick(tab) {
+    if (tab.remoteMsg && tab === activeTab) { toggleRemoteFold(); return; }
+    selectTab(tab); // its panel shows the code
+    if (tab.remoteMsg) return;
     post("remote.start", {});
     // optimistic — host confirms; while a turn runs it only arms the start (no lock, the turn goes on)
     applyRemoteState(isTurnActive()
       ? { state: "pending", message: "Remote control starts as soon as Claude has finished this turn." }
       : { state: "starting" });
-  });
+  }
 
   btnRemoteEnd.addEventListener("click", () => {
     btnRemoteEnd.disabled = true;
@@ -5858,6 +6696,7 @@
     loading: {},     // tab → true while a load runs
     errors: {},      // tab → message
     details: {},     // plugin id → details | "loading" | null (none)
+    staleDetails: false, // read them again with the next plugin list
     expanded: new Set(),
     search: "",
     market: "",
@@ -5894,6 +6733,7 @@
   // ── actions (phase 4): one request per click, the row shows "busy" until manage.actionResult ──
   let manageReq = 0;
   const manageBusy = {};    // row key → true while its action runs
+  const manageSettling = {}; // tab → row keys that are busy until its list has been read again
   const managePending = {}; // requestId → { action, payload, key, label }
 
   function manageAction(action, payload, key, label) {
@@ -5907,7 +6747,10 @@
   function onManageActionResult(m) {
     const p = managePending[m.requestId] || {};
     delete managePending[m.requestId];
-    if (p.key) delete manageBusy[p.key];
+    // The row stays "Working…" until the list with the new state is there — it would show the old one in between.
+    if (p.key && m.ok && manageEl && (m.reload || []).indexOf(manage.tab) >= 0)
+      (manageSettling[manage.tab] = manageSettling[manage.tab] || []).push(p.key);
+    else if (p.key) delete manageBusy[p.key];
     if (m.confirm && m.confirm.sha256) {
       // the marketplace wants to run a command for this plugin — a person has to see it first
       openConfirmModal({
@@ -5917,6 +6760,7 @@
           + "\n\nOnly continue if you trust this marketplace.",
         confirmLabel: "Run and continue",
         danger: true,
+        focusCancel: true, // it opens on its own, seconds after the click: an Enter meant for something else must not run it
         onConfirm: () => manageAction(p.action, Object.assign({}, p.payload, { acceptSha256: m.confirm.sha256 }), p.key, p.label),
       });
     } else if (!m.ok) {
@@ -5929,9 +6773,9 @@
     }
     if (m.openPath) post("editor.openFile", { path: m.openPath });
     (m.reload || []).forEach((tab) => {
-      if (tab === "installed") manage.details = {};
-      delete manage.data[tab];
-      if (manageEl && manage.tab === tab) loadManageTab(tab, true);
+      if (tab === "installed") manage.staleDetails = true;
+      if (manageEl && manage.tab === tab) loadManageTab(tab, true); // the old list stays on screen meanwhile
+      else delete manage.data[tab];
     });
     if (manageEl) renderManage();
   }
@@ -6049,11 +6893,31 @@
     } else if (m.type === "manage.error") {
       manage.loading[m.tab] = false;
       manage.errors[m.tab] = m.message || "Something went wrong.";
+      settleManageRows(m.tab);
     } else if (tabOf[m.type]) {
       manage.loading[tabOf[m.type]] = false;
       manage.data[tabOf[m.type]] = m;
+      settleManageRows(tabOf[m.type]);
+      if (m.type === "manage.plugins" && manage.staleDetails) reloadPluginDetails(m.installed || []);
     }
     if (manageEl) renderManage();
+  }
+
+  function settleManageRows(tab) {
+    (manageSettling[tab] || []).forEach((key) => { delete manageBusy[key]; });
+    delete manageSettling[tab];
+  }
+
+  /** After a change or ↻ the details are read again: right away for the open rows, for the others when they open. */
+  function reloadPluginDetails(plugins) {
+    manage.staleDetails = false;
+    const old = manage.details;
+    manage.details = {};
+    plugins.forEach((p) => {
+      if (!manage.expanded.has(p.id)) return;
+      manage.details[p.id] = old[p.id] || "loading"; // keep showing the old ones until the new ones are there
+      post("manage.details", { id: p.id });
+    });
   }
 
   function renderManage() {
@@ -6070,9 +6934,10 @@
     reload.setAttribute("aria-label", "Reload");
     reload.appendChild(svg('<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>', { width: 15, height: 15 }));
     reload.addEventListener("click", () => {
-      if (manage.tab === "installed") manage.details = {};
+      if (manage.tab === "installed") manage.staleDetails = true;
       loadManageTab(manage.tab, true);
     });
+    reload.classList.toggle("busy", !!manage.loading[manage.tab]);
     head.appendChild(reload);
     const close = el("button", "icon-btn small");
     close.title = "Close (Esc)";
@@ -6170,7 +7035,11 @@
   function buildPluginDetails(p, d) {
     const box = el("div", "manage-details");
     if (d === "loading") { box.appendChild(el("div", "manage-dim", "Loading details…")); return box; }
-    if (!d) { box.appendChild(el("div", "manage-dim", "No details available.")); return box; }
+    if (!d) { // e.g. a broken plugin — that is the one to update or remove
+      box.appendChild(el("div", "manage-dim", "No details available."));
+      if (!pluginManaged(p)) box.appendChild(pluginActions(p));
+      return box;
+    }
     if (d.description) box.appendChild(el("div", "manage-desc", d.description));
     if (d.alwaysOnTokens != null) {
       const cost = el("div", "manage-cost");
@@ -6622,80 +7491,163 @@
   // -------------------------------------------------------------------------
   // Header buttons
   // -------------------------------------------------------------------------
-  $("btn-history").addEventListener("click", function () {
-    const pop = el("div", "popover history-panel");
-    pop.appendChild(el("div", "history-empty", "Loading…"));
-    openPopover(this, pop, { align: "end" });
-    historyPanelEl = pop;
-    post("session.listRequest", {});
-  });
-  let historyPanelEl = null;
+  // History and archive: the same panel over different chats — search on top, a click loads a chat into the strip (far
+  // left). The history lists what the strip does not show and can archive; the archive can delete.
+  let chatsPanel = { kind: "", el: null, sessions: null, archived: 0, query: "", hitsFor: null, hits: new Map() }; // hits: session id → snippet
+  $("btn-history").addEventListener("click", () => openChatsPanel("history"));
+  $("btn-archive").addEventListener("click", () => openChatsPanel("archive"));
 
-  function renderHistoryList(sessions) {
-    if (!historyPanelEl || !openOverlay || openOverlay.el !== historyPanelEl) return;
-    historyPanelEl.innerHTML = "";
+  function openChatsPanel(kind, query) {
+    const archive = kind === "archive";
+    const pop = el("div", "popover history-panel");
+    const search = document.createElement("input");
+    search.type = "search";
+    search.className = "history-search";
+    search.placeholder = archive ? "Search the archive…" : "Search chats…";
+    search.setAttribute("aria-label", search.placeholder.replace("…", ""));
+    search.spellcheck = false;
+    search.value = query || "";
+    let timer = 0;
+    const find = () => { if (chatsPanel.query.length >= 2) post(archive ? "archive.search" : "session.search", { query: chatsPanel.query }); };
+    search.addEventListener("input", () => {
+      chatsPanel.query = search.value.trim();
+      refreshChatsPanel(); // titles right away, what was written in the chats after the host's answer
+      clearTimeout(timer);
+      timer = setTimeout(find, 200);
+    });
+    search.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== "ArrowDown") return;
+      e.preventDefault();
+      const first = pop.querySelector(".history-item");
+      if (first && e.key === "Enter") first.click();
+      else if (first) first.focus();
+    });
+    pop.appendChild(search);
+    const list = el("div", "history-list");
+    list.appendChild(el("div", "history-empty", "Loading…"));
+    pop.appendChild(list);
+    const more = el("button", "history-more");
+    more.type = "button";
+    more.hidden = true;
+    more.addEventListener("click", () => openChatsPanel("archive", chatsPanel.query));
+    pop.appendChild(more);
+    openPopover($(archive ? "btn-archive" : "btn-history"), pop, { align: archive ? "end" : "start", grow: true });
+    chatsPanel = { kind, el: pop, sessions: null, archived: 0, query: search.value.trim(), hitsFor: null, hits: new Map() };
+    search.focus();
+    post(archive ? "archive.listRequest" : "session.listRequest", {});
+    find();
+  }
+
+  function onChatList(kind, sessions, archived) {
+    if (chatsPanel.kind !== kind) return;
+    chatsPanel.sessions = sessions;
+    chatsPanel.archived = archived;
+    if (chatsPanel.query.length >= 2 && chatsPanel.hitsFor === chatsPanel.query) // the list changed under a search
+      post(kind === "archive" ? "archive.search" : "session.search", { query: chatsPanel.query });
+    refreshChatsPanel();
+  }
+
+  function onChatMatches(kind, m) {
+    if (chatsPanel.kind !== kind) return;
+    chatsPanel.hitsFor = m.query;
+    chatsPanel.hits = new Map((m.hits || []).map((h) => [h.id, h.snippet]));
+    refreshChatsPanel();
+  }
+
+  /** Appends text to node with every occurrence of query marked. */
+  function appendMarked(node, text, query) {
+    const lower = text.toLowerCase(), q = query.toLowerCase();
+    let from = 0;
+    for (let at = q ? lower.indexOf(q) : -1; at >= 0; at = lower.indexOf(q, from)) {
+      node.appendChild(document.createTextNode(text.slice(from, at)));
+      node.appendChild(el("mark", "hi-mark", text.slice(at, at + q.length)));
+      from = at + q.length;
+    }
+    node.appendChild(document.createTextNode(text.slice(from)));
+    return node;
+  }
+
+  function refreshChatsPanel() {
+    const p = chatsPanel;
+    if (!p.el || !openOverlay || openOverlay.el !== p.el || !p.sessions) return;
+    const archive = p.kind === "archive";
+    const list = p.el.querySelector(".history-list");
+    const focused = list.contains(document.activeElement) && document.activeElement.closest(".history-item");
+    const focusedId = focused ? focused.dataset.id : null, scroll = list.scrollTop;
+    list.innerHTML = "";
+    const query = p.query, q = query.toLowerCase();
+    const hits = p.hitsFor === query ? p.hits : new Map();
+    const inStrip = (s) => archive ? null : tabs.find((x) => x.sessionId === s.id) || null;
+    let sessions = q
+      ? p.sessions.filter((s) => (s.title || "").toLowerCase().indexOf(q) >= 0 || (s.preview || "").toLowerCase().indexOf(q) >= 0 || hits.has(s.id))
+      : p.sessions.filter((s) => { const tab = inStrip(s); return !tab || !tab.fits; });
+    if (!archive && !q) { // what the strip has no room for comes first, in its order
+      const place = (s) => { const tab = inStrip(s); return tab ? tabs.indexOf(tab) : tabs.length; };
+      sessions = sessions.map((s, i) => [s, i]).sort((a, b) => place(a[0]) - place(b[0]) || a[1] - b[1]).map((x) => x[0]);
+    }
+    const more = p.el.querySelector(".history-more");
+    more.hidden = archive || !p.archived;
+    more.textContent = (q ? "Search the archive, too" : "Archive") + " (" + p.archived + ")…";
     if (!sessions.length) {
-      historyPanelEl.appendChild(el("div", "history-empty", "No sessions yet."));
+      const waiting = q.length >= 2 && p.hitsFor !== query;
+      list.appendChild(el("div", "history-empty", waiting ? "Searching…" : q ? "No chat contains “" + query + "”."
+        : archive ? "The archive is empty. Chats without activity move here by themselves — when, is set in Advanced options."
+        : p.sessions.length ? "All your chats are in the header." : "No other chats yet."));
+      openOverlay.reposition();
       return;
     }
-    // While a turn runs OR a post-turn edit review is still pending, LOADING a session would disrupt
-    // things — the list opens but loading is disabled (delete stays available). The host also guards
-    // switching via TurnRunningBlocks.
-    const loadBlocked = isBlocked();
-    if (loadBlocked)
-      historyPanelEl.appendChild(el("div", "history-hint",
-        isTurnActive() ? "Stop the current turn to switch sessions."
-                       : "Review the changed files before switching sessions."));
     sessions.forEach((s) => {
-      // open in another tab → a click selects that tab (one chat, one tab) — allowed even while this tab is busy
-      const otherTab = tabs.find((x) => x !== activeTab && x.sessionId === s.id) || null;
-      const blockedHere = loadBlocked && !otherTab;
-      // A div (not a button) so the delete button can nest inside without invalid markup.
-      const item = el("div", "history-item" + (s.id === state.sessionId ? " active" : "")
-        + (otherTab ? " in-tab" : "") + (blockedHere ? " disabled" : ""));
+      const tab = inStrip(s), shown = tab && tab.fits;
+      // A div (not a button) so the action button can nest inside without invalid markup.
+      const item = el("div", "history-item" + (tab && tab === activeTab ? " active" : ""));
+      item.dataset.id = s.id;
+      item.tabIndex = 0;
       const top = el("div", "hi-top");
-      top.appendChild(el("span", "hi-title", s.title || "Untitled"));
-      if (otherTab) {
+      top.appendChild(appendMarked(el("span", "hi-title"), s.title || "Untitled", query));
+      if (shown) {
         const badge = el("span", "hi-tab", "open");
-        badge.title = "Open in another tab — click to switch to it";
+        badge.title = "In the header already — click to switch to it";
         top.appendChild(badge);
       }
       top.appendChild(el("span", "hi-time", relativeTime(s.updatedAt)));
-      // Delete stays available even while loading is blocked.
-      const del = el("button", "hi-delete");
-      del.title = "Delete session";
-      del.setAttribute("aria-label", "Delete session");
-      del.appendChild(iconTrash());
-      del.addEventListener("click", (e) => { e.stopPropagation(); confirmDeleteSession(s); });
-      top.appendChild(del);
-      item.appendChild(top);
-      if (s.preview) item.appendChild(el("div", "hi-preview", s.preview));
-      if (otherTab) {
-        item.addEventListener("click", () => { closeAllOverlays(); selectTab(otherTab); });
-      } else if (!loadBlocked) {
-        item.addEventListener("click", () => {
-          post("session.load", { sessionId: s.id });
-          closeAllOverlays();
+      if (!shown) {
+        const act = el("button", "hi-btn" + (archive ? " danger" : ""));
+        act.type = "button";
+        act.title = archive ? "Delete for good" : "Move to the archive";
+        act.setAttribute("aria-label", act.title);
+        act.appendChild(archive ? iconTrash() : iconArchive());
+        act.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (archive) confirmDeleteChat(s);
+          else post("chat.archive", { sessionId: s.id });
         });
+        top.appendChild(act);
       }
-      historyPanelEl.appendChild(item);
+      item.appendChild(top);
+      const preview = (q && hits.get(s.id)) || s.preview;
+      if (preview) item.appendChild(appendMarked(el("div", "hi-preview"), preview, query));
+      item.addEventListener("keydown", (e) => {
+        if (e.target !== item) return;
+        if (e.key === "Enter") { e.preventDefault(); item.click(); }
+        const next = e.key === "ArrowDown" ? item.nextElementSibling : e.key === "ArrowUp" ? item.previousElementSibling : null;
+        if (next) { e.preventDefault(); next.focus(); }
+      });
+      item.addEventListener("click", () => {
+        closeAllOverlays();
+        if (shown) { selectTab(tab); return; }
+        focusNextChat = true;
+        post("session.load", { sessionId: s.id });
+      });
+      list.appendChild(item);
+      if (s.id === focusedId) item.focus({ preventScroll: true });
     });
-    if (openOverlay) openOverlay.reposition();
+    list.scrollTop = scroll;
+    openOverlay.reposition();
   }
 
   $("btn-new").addEventListener("click", () => {
-    if (isTurnActive()) return; // a turn is running — don't clear/switch (button is also disabled)
-    // optimistic empty state
-    state.messages = [];
-    state.title = "Untitled";
-    state.activeAssistant = null;
-    T.inner.innerHTML = "";
-    T.curTurnDivider = null; T.curTurnFooter = null; T.footerChain = null; // transcript cleared → drop stale turn-footer refs
-    clearRunningAgents(); // transcript cleared → drop any running-agents list
-    updateTitle();
-    renderEmptyOrSignin();
-    applyStatus("ready");
-    post("session.new", {});
+    focusNextChat = true;
+    post("chat.new", {});
   });
 
   // Fonts (settings window → Fonts; host → font.state): "chat" (the UI row) = --font-chat (all text that isn't code: transcript, tool-card heads,
@@ -6826,7 +7778,16 @@
   }
 
   function openLoginDialog(consoleMode) {
-    if (loginUi) { setLoginStatus("starting"); return; }
+    if (loginUi) { // again, or with the other kind of account: the old link and code are void
+      setLoginFailed(false);
+      loginUi.openBtn.disabled = true;
+      loginUi.manualUrl = "";
+      loginUi.codeInput.value = "";
+      showLoginLink();
+      applyLoginMode(consoleMode);
+      setLoginStatus("starting");
+      return;
+    }
     const backdrop = el("div", "modal-backdrop login-backdrop");
     const modal = el("div", "modal login-modal");
     modal.setAttribute("role", "dialog");
@@ -6839,7 +7800,10 @@
     openBtn.type = "button";
     openBtn.disabled = true;
     openBtn.title = "Opens the sign-in page in your browser. Confirm there — this dialog closes by itself.";
-    openBtn.addEventListener("click", () => post("auth.open", {}));
+    openBtn.addEventListener("click", () => {
+      if (loginUi.failed) startLogin(loginUi.console); // the CLI process is gone — a fresh attempt needs a new one
+      else post("auth.open", {});
+    });
     modal.appendChild(openBtn);
 
     // another device: QR + the code the page shows afterwards
@@ -6847,16 +7811,16 @@
     const qrWrap = el("div", "login-qr-wrap");
     const qr = document.createElement("canvas");
     qr.className = "remote-qr login-qr";
-    qr.width = 120;
-    qr.height = 120;
+    qr.width = 140; // 3 px per module for the CLI's link (~80 characters)
+    qr.height = 140;
     qr.hidden = true;
     qr.title = "Scan with your phone";
     qrWrap.appendChild(qr);
     other.appendChild(qrWrap);
     const otherText = el("div", "login-other-text");
     otherText.appendChild(el("div", "login-other-title", "On another device"));
-    otherText.appendChild(el("div", "login-other-hint",
-      "Scan the code (or copy the link), sign in there, then paste the code the page shows:"));
+    const otherHint = el("div", "login-other-hint", "");
+    otherText.appendChild(otherHint);
     const codeRow = el("div", "login-code-row");
     const codeInput = document.createElement("input");
     codeInput.type = "text";
@@ -6869,11 +7833,11 @@
     codeBtn.disabled = true;
     const submitCode = () => {
       const code = codeInput.value.trim();
-      if (!code) return;
+      if (!code || codeInput.disabled) return;
       post("auth.code", { code });
       setLoginStatus("verifying");
     };
-    codeInput.addEventListener("input", () => { codeBtn.disabled = !codeInput.value.trim(); });
+    codeInput.addEventListener("input", () => { codeBtn.disabled = codeInput.disabled || !codeInput.value.trim(); });
     codeInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); submitCode(); } });
     codeBtn.addEventListener("click", submitCode);
     codeRow.appendChild(codeInput);
@@ -6912,10 +7876,31 @@
       if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeLoginDialog(true); }
     });
     overlayLayer.appendChild(backdrop);
-    loginUi = { backdrop, intro, statusEl, openBtn, qr, copyBtn, codeInput, codeBtn, consoleBtn, console: consoleMode, manualUrl: "" };
+    loginUi = { backdrop, intro, statusEl, openBtn, qr, qrWrap, otherHint, copyBtn, codeInput, codeBtn, consoleBtn,
+      console: consoleMode, manualUrl: "", failed: false };
+    showLoginLink();
     applyLoginMode(consoleMode);
     setLoginStatus("starting");
     openBtn.focus();
+  }
+
+  /** The link for another device: QR code and copy button, as far as there is one (yet). */
+  function showLoginLink() {
+    const url = loginUi.manualUrl;
+    loginUi.qr.hidden = true;
+    if (url) drawQr(loginUi.qr, url); // stays hidden when the link is too long for a code
+    loginUi.qrWrap.hidden = !!url && loginUi.qr.hidden;
+    loginUi.copyBtn.hidden = !url;
+    loginUi.otherHint.textContent = (loginUi.qrWrap.hidden ? "Copy the link" : "Scan the code (or copy the link)")
+      + ", sign in there, then paste the code the page shows:";
+  }
+
+  /** After an error the CLI is gone: the main button starts over, a code has nobody to go to. */
+  function setLoginFailed(failed) {
+    loginUi.failed = failed;
+    loginUi.openBtn.textContent = failed ? "Try again" : "Open sign-in page";
+    loginUi.codeInput.disabled = failed;
+    loginUi.codeBtn.disabled = failed || !loginUi.codeInput.value.trim();
   }
 
   function applyLoginMode(consoleMode) {
@@ -6958,16 +7943,11 @@
     applyLoginMode(!!m.console);
     if (m.manualUrl && m.manualUrl !== loginUi.manualUrl) {
       loginUi.manualUrl = m.manualUrl;
-      drawQr(loginUi.qr, m.manualUrl);
-      loginUi.copyBtn.hidden = false;
+      showLoginLink();
     }
-    loginUi.openBtn.disabled = !m.hasLink;
-    if (s === "error") {
-      // the CLI process is gone — a fresh attempt needs a new one
-      loginUi.openBtn.disabled = false;
-      loginUi.openBtn.textContent = "Try again";
-      loginUi.openBtn.onclick = (e) => { e.stopImmediatePropagation(); loginUi.openBtn.onclick = null; loginUi.openBtn.textContent = "Open sign-in page"; startLogin(loginUi.console); };
-    }
+    if (s !== "verifying") loginUi.openBtn.disabled = !m.hasLink;
+    setLoginFailed(s === "error");
+    if (s === "error") loginUi.openBtn.disabled = false;
     setLoginStatus(s, m.message);
   }
 
@@ -7100,7 +8080,7 @@
     // Installed extension version (from session.init) — so the user knows what they're running.
     if (appVersion) pop.appendChild(el("div", "appearance-version", "Version " + appVersion));
 
-    openPopover(this, pop, { align: "end" });
+    openPopover(this, pop, { align: "end", grow: true }); // as tall as the panel allows, scrolls only when it must
   });
 
   // -------------------------------------------------------------------------
@@ -7130,17 +8110,41 @@
       const b = el("button", "menu-item");
       b.appendChild(el("span", null, c.command));
       if (c.desc) b.appendChild(el("span", "mi-sub", c.desc));
-      b.addEventListener("click", () => { runSlash(c.command); closeAllOverlays(); });
+      b.addEventListener("click", () => { closeAllOverlays(); runSlash(c.command); }); // (/logout opens a dialog)
       pop.appendChild(b);
     });
     openPopover(this, pop, { align: "start", side: "top" });
   });
 
+  const REMOTE_SLASH_HINT = "Slash commands act on the local session — they are locked while Remote Control is active.";
+  // answered without a CLI turn — these don't have to wait for the running one
+  const SLASH_NO_TURN = ["/clear", "/help", "/login", "/logout"];
+
   function runSlash(command) {
+    if (state.remoteActive) { showNotify({ level: "info", message: REMOTE_SLASH_HINT, autoClose: 6000 }); return; }
+    if (isTurnActive() && SLASH_NO_TURN.indexOf(command) < 0) { queueSlash(command); return; }
     if (command === "/login") startLogin(false);           // the sign-in dialog (host: claude auth login)
     else if (command === "/logout") confirmLogout();
     else post("slash.run", { command });
     if (input.value.trim().startsWith("/")) { unqueueForEdit(); input.value = ""; autoGrow(); updateSendEnabled(); }
+  }
+
+  /** During a turn: the command takes the composer's one queue slot and runs when the turn is done. */
+  function queueSlash(command) {
+    const draft = input.value.trim();
+    if (state.queued || (draft && !/^\/\S*$/.test(draft))) { // never overwrite what the user wrote
+      showNotify({
+        level: "info",
+        message: "Claude is still working and the input already holds " + (state.queued ? "a queued prompt" : "a draft")
+          + " — " + command + " was not queued.",
+        autoClose: 6000,
+      });
+      return;
+    }
+    input.value = command;
+    T.slashCommand = command;
+    autoGrow();
+    queuePrompt();
   }
 
   // -------------------------------------------------------------------------
@@ -7151,14 +8155,16 @@
   let slashAutoItems = [];
   let slashAutoIndex = 0;
 
+  function slashMatches(text) {
+    if (text[0] !== "/" || text.indexOf("\n") !== -1) return [];
+    const filter = text.toLowerCase();
+    return SLASH_COMMANDS.filter((c) => c.command.toLowerCase().startsWith(filter));
+  }
+
   function maybeOpenSlashAutocomplete() {
-    const v = input.value;
-    if (v.length > 0 && v[0] === "/" && v.indexOf("\n") === -1) {
-      const filter = v.toLowerCase();
-      const matches = SLASH_COMMANDS.filter((c) => c.command.toLowerCase().startsWith(filter));
-      if (matches.length) { openSlashAutocomplete(matches); return; }
-    }
-    closeSlashAutocomplete();
+    const matches = state.remoteActive ? [] : slashMatches(input.value); // remote: locked, the composer says why
+    if (matches.length) openSlashAutocomplete(matches);
+    else closeSlashAutocomplete();
   }
 
   function openSlashAutocomplete(matches) {
@@ -7227,7 +8233,28 @@
   let atAutoEl = null;
   let atAutoItems = [];
   let atAutoIndex = 0;
-  let atFragmentStart = -1; // index of "@" in input.value for the active fragment
+  let atSession = false; // an "@…" is being typed
+  let atQuery = null;    // what the host was asked for last (files.search); its answer carries atSeq
+  let atSeq = 0;
+  let atStale = false;   // that answer is still missing: the open list belongs to the text before
+  let atPickWhenFresh = false; // Enter came first → take the best hit as soon as it is there
+  let atCaret = -1;      // caret position the open list belongs to
+
+  /** The "@…" fragment the caret stands in: { start, end, query }, or null. A path with spaces is written
+      @"…" (the CLI cuts an unquoted one at the first space); its closing quote belongs to the fragment. */
+  function atFragment() {
+    const caret = input.selectionStart != null ? input.selectionStart : input.value.length;
+    const m = /(?:^|\s)@(?:"([^"\n]*)|([^\s@"]*))$/.exec(input.value.slice(0, caret));
+    if (!m) return null;
+    const quoted = m[1] != null;
+    const query = quoted ? m[1] : m[2];
+    if (query.startsWith("browser:")) return null;
+    return {
+      start: caret - query.length - (quoted ? 2 : 1),
+      end: quoted && input.value[caret] === '"' ? caret + 1 : caret,
+      query,
+    };
+  }
 
   /** Inserts text at the caret and re-runs the input pipeline (focus + autocomplete). */
   function insertAtCaret(text) {
@@ -7244,29 +8271,27 @@
   }
 
   function maybeOpenAtAutocomplete() {
-    const caret = input.selectionStart != null ? input.selectionStart : input.value.length;
-    const upToCaret = input.value.slice(0, caret);
-    const match = /(^|\s)@([^\s@]*)$/.exec(upToCaret);
-    if (!match || match[2].startsWith("browser:")) {
-      closeAtAutocomplete();
-      return;
-    }
-    atFragmentStart = caret - match[2].length - 1;
+    const frag = atFragment();
+    if (!frag) { closeAtAutocomplete(); return; }
+    if (atSession && frag.query === atQuery) { atCaret = input.selectionStart; return; }
+    atSession = true;
+    atQuery = frag.query;
+    atStale = true;
+    atPickWhenFresh = false;
+    atCaret = input.selectionStart;
+    post("files.search", { id: ++atSeq, query: frag.query }); // the host ranks the whole workspace; the old list stays until then
+  }
 
-    if (state.workspaceFiles === null) {
-      if (!state.filesRequested) {
-        state.filesRequested = true;
-        post("files.listRequest", {});
-      }
-      return; // opens once files.list arrives
-    }
-
-    const query = match[2].toLowerCase();
-    const matches = state.workspaceFiles
-      .filter((f) => f.path.toLowerCase().indexOf(query) !== -1)
-      .slice(0, 12);
-    if (!matches.length) { closeAtAutocomplete(); return; }
-    openAtAutocomplete(matches);
+  function onFileMatches(m) {
+    if (!atSession || m.id !== atSeq) return; // typed on, picked or closed meanwhile
+    atStale = false;
+    if (!atFragment()) { closeAtAutocomplete(); return; }
+    const files = (m.files || []).slice(0, 30);
+    const pick = atPickWhenFresh;
+    atPickWhenFresh = false;
+    if (!files.length) { hideAtList(); return; }
+    openAtAutocomplete(files);
+    if (pick) selectAtAutocomplete(0);
   }
 
   function openAtAutocomplete(matches) {
@@ -7289,23 +8314,39 @@
       atAutoEl.appendChild(b);
     });
     atAutoOpen = true;
+    atCaret = input.selectionStart;
     positionPopover(composer, atAutoEl, { align: "start", side: "top" });
   }
 
-  function closeAtAutocomplete() {
+  function hideAtList() {
     if (atAutoEl) { atAutoEl.remove(); atAutoEl = null; }
     atAutoOpen = false;
     atAutoItems = [];
-    atFragmentStart = -1;
   }
+  function closeAtAutocomplete() {
+    hideAtList();
+    atSession = false;
+    atQuery = null;
+    atPickWhenFresh = false;
+  }
+
+  // the caret moved without typing (arrow keys, Home, a click) → the open list follows it or closes
+  function syncAtCaret() {
+    if (atAutoOpen && input.selectionStart !== atCaret) maybeOpenAtAutocomplete();
+  }
+  input.addEventListener("keyup", syncAtCaret);
+  input.addEventListener("click", syncAtCaret);
 
   function selectAtAutocomplete(idx) {
     const f = atAutoItems[idx];
-    if (!f || atFragmentStart < 0) return;
-    const caret = input.selectionStart != null ? input.selectionStart : input.value.length;
-    const insertion = "@" + f.path + (f.isDir ? "/" : " ");
-    input.value = input.value.slice(0, atFragmentStart) + insertion + input.value.slice(caret);
-    const newCaret = atFragmentStart + insertion.length;
+    const frag = atFragment();
+    if (!f || !frag) { closeAtAutocomplete(); return; }
+    const quoted = /\s/.test(f.path);
+    const path = f.path + (f.isDir ? "/" : "");
+    const insertion = (quoted ? '@"' + path + '"' : "@" + path) + (f.isDir ? "" : " ");
+    input.value = input.value.slice(0, frag.start) + insertion + input.value.slice(frag.end);
+    // a folder keeps the caret inside the quotes, so the next level can be picked or typed
+    const newCaret = frag.start + insertion.length - (quoted && f.isDir ? 1 : 0);
     input.focus();
     input.setSelectionRange(newCaret, newCaret);
     closeAtAutocomplete();
@@ -7325,7 +8366,9 @@
     }
     if (e.key === "Enter" || e.key === "Tab") {
       e.preventDefault();
-      selectAtAutocomplete(atAutoIndex); return true;
+      if (atStale) atPickWhenFresh = true; // the list on screen is not the one for this text
+      else selectAtAutocomplete(atAutoIndex);
+      return true;
     }
     if (e.key === "Escape") {
       e.preventDefault();
@@ -7337,6 +8380,7 @@
     if (!atAutoEl) return;
     const items = atAutoEl.querySelectorAll(".menu-item");
     items.forEach((it, i) => it.classList.toggle("active", i === atAutoIndex));
+    if (items[atAutoIndex]) items[atAutoIndex].scrollIntoView({ block: "nearest" });
   }
 
   function iconFile() {
@@ -7594,7 +8638,6 @@
   let resizeTimer = null;
   let rafPending = false;
   const ro = new ResizeObserver(() => {
-    const wasBottom = isNearBottom();
     if (resizeTimer) clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       if (rafPending) return;
@@ -7603,8 +8646,9 @@
         rafPending = false;
         recomputeMaxInputHeight();
         applyHeightClass();
+        measureHeader();
+        renderTabStrip(); // more or fewer chats fit
         if (openOverlay) openOverlay.reposition();
-        if (wasBottom) scrollToBottom(true);
       });
     }, 50);
   });
@@ -7619,48 +8663,122 @@
   // -------------------------------------------------------------------------
   let mock = null;
   if (!hasHost) {
-    // one simulated session per tab, plus the tab list the host would keep
+    // one simulated session per chat in the strip, plus the places the host would keep (strip, history, archive)
     const mocks = {};
-    const mockTabs = ["t1"];
-    let mockActive = "t1";
-    let mockNextTab = 2;
+    const ago = (days) => new Date(Date.now() - days * 86400000).toISOString();
+    const chat = (id, title, days, preview) => ({ id, title, updatedAt: ago(days), preview });
+    const mockStrip = [
+      { id: "t1", chat: { id: "mock-1", title: "Untitled", updatedAt: ago(0), preview: "" } },
+      { id: "t2", chat: chat("mock-2", "Fix diff renderer", 0.1, "The inline diff was off by one line") },
+      { id: "t3", chat: chat("mock-3", "Add status bar meters", 1, "Session and weekly usage") },
+      { id: "t4", chat: chat("mock-4", "Round invoice totals", 2, "Totals differ by a cent when discounts apply") },
+    ];
+    const mockHistory = [
+      chat("mock-5", "Refactor the parser module", 3, "Split the parser into a reader and a mapper"),
+      chat("mock-6", "Cart badge is not updated", 4, "The badge listens to the wrong event"),
+      chat("mock-7", "Export orders as CSV", 6, "Semicolons for Excel, UTF-8 with BOM"),
+    ];
+    const mockArchive = [
+      chat("mock-8", "Database migration for customers", 12, "Adds an index on the email column"),
+      chat("mock-9", "Slow product search", 21, "The query ran once per category"),
+      chat("mock-10", "Login page redesign", 40, "Two columns, the form on the right"),
+    ];
+    let mockActive = "t1", mockNextTab = 5;
     const mockFor = (id) => mocks[id] || (mocks[id] = createMock(id));
-    const mockTabsState = () => setTimeout(() => handle({ type: "tabs.state", tabs: mockTabs.map((id) => ({ id })), activeId: mockActive, max: 3 }), 0);
+    const place = (id) => mockStrip.findIndex((x) => x.id === id);
+    const byDate = (a, b) => (a.updatedAt < b.updatedAt ? 1 : -1);
+    const later = (m, ms) => setTimeout(() => handle(m), ms || 0);
+    const mockTabsState = () => later({ type: "tabs.state", tabs: mockStrip.map((x) => ({ id: x.id })), activeId: mockActive });
+    const mockLists = () => {
+      const known = mockStrip.filter((x) => x.chat.preview).map((x) => x.chat).concat(mockHistory).sort(byDate);
+      later({ type: "session.list", sessions: known, archived: mockArchive.length }, 40);
+      later({ type: "archive.list", sessions: mockArchive.slice().sort(byDate) }, 40);
+    };
+    const mockTake = (list, id) => { const i = list.findIndex((x) => x.id === id); return i < 0 ? null : list.splice(i, 1)[0]; };
+    const mockInsert = (c) => {
+      const id = "t" + mockNextTab++;
+      mockStrip.unshift({ id, chat: c || { id: "mock-new-" + id, title: "Untitled", updatedAt: ago(0), preview: "" } });
+      mockActive = id;
+      while (mockStrip.length > 10) mockHistory.push(mockStrip.pop().chat);
+      mockTabsState();
+      setTimeout(() => mockFor(id).receive(c ? { type: "mock.show", chat: c } : { type: "session.new", tab: id }), 0);
+      mockLists();
+    };
+    const mockLeave = (id, list) => {
+      const i = place(id);
+      if (i < 0) return;
+      const left = mockStrip.splice(i, 1)[0];
+      if (mocks[id]) mocks[id].dispose();
+      delete mocks[id];
+      if (left.chat.preview) list.push(left.chat);
+      if (!mockStrip.length) return mockInsert(null);
+      if (mockActive === id) mockActive = mockStrip[Math.min(i, mockStrip.length - 1)].id;
+      mockShow(mockActive);
+      mockTabsState();
+      mockLists();
+    };
+    const mockShow = (id) => {
+      const x = mockStrip[place(id)];
+      if (x && x.chat.preview && !x.shown) { x.shown = true; mockFor(id).receive({ type: "mock.show", chat: x.chat }); }
+    };
+    const mockMatches = (type, list, query) => later({ type, query,
+      hits: list.slice(0, 1).map((s) => ({ id: s.id, snippet: "… the " + query + " is read line by line …" })) }, 60);
     mock = {
       receive(msg) {
         switch (msg.type) {
           case "ready":
             mockTabsState();
-            return mockFor("t1").receive(msg);
-          case "tab.new": {
-            if (mockTabs.length >= 3) return mockTabsState();
-            const id = "t" + mockNextTab++;
-            mockTabs.push(id);
-            mockActive = id;
-            mockTabsState();
-            return mockFor(id).receive({ type: "session.new", tab: id });
-          }
+            mockFor("t1").receive(msg);
+            mockStrip.slice(1).forEach((x) => setTimeout(() => mockFor(x.id).receive({ type: "mock.frame", chat: x.chat }), 25));
+            return;
           case "tab.select":
             mockActive = msg.id;
-            return;
-          case "tab.close": {
-            const i = mockTabs.indexOf(msg.id);
-            if (i < 0) return;
-            mockTabs.splice(i, 1);
-            if (mocks[msg.id]) mocks[msg.id].dispose();
-            delete mocks[msg.id];
-            if (!mockTabs.length) {
-              const id = "t" + mockNextTab++;
-              mockTabs.push(id);
-              mockActive = id;
-              mockTabsState();
-              return mockFor(id).receive({ type: "session.new", tab: id });
-            }
-            if (mockActive === msg.id) mockActive = mockTabs[Math.min(i, mockTabs.length - 1)];
+            return mockShow(msg.id);
+          case "tab.draft": return;
+          case "chat.new": {
+            const unused = mockStrip.find((x) => !x.chat.preview && !hasDraft(tabById(x.id)) && !tabById(x.id).messages.length);
+            if (!unused) return mockInsert(null);
+            mockStrip.splice(mockStrip.indexOf(unused), 1);
+            mockStrip.unshift(unused);
+            mockActive = unused.id;
             return mockTabsState();
           }
+          case "chat.move": {
+            const moved = mockStrip.splice(place(msg.id), 1)[0];
+            const at = msg.before ? place(msg.before) : -1;
+            mockStrip.splice(at < 0 ? mockStrip.length : at, 0, moved);
+            return mockTabsState();
+          }
+          case "chat.toHistory": return mockLeave(msg.id, mockHistory);
+          case "chat.archive": {
+            if (msg.id) return mockLeave(msg.id, mockArchive);
+            const c = mockTake(mockHistory, msg.sessionId);
+            if (c) mockArchive.push(c);
+            else mockStrip.filter((x) => x.chat.id === msg.sessionId).forEach((x) => mockLeave(x.id, mockArchive));
+            return mockLists();
+          }
+          case "session.load": {
+            const x = mockStrip.find((y) => y.chat.id === msg.sessionId);
+            if (!x) return mockInsert(mockTake(mockHistory, msg.sessionId) || mockTake(mockArchive, msg.sessionId));
+            mockStrip.splice(mockStrip.indexOf(x), 1);
+            mockStrip.unshift(x);
+            mockActive = x.id;
+            mockShow(x.id);
+            return mockTabsState();
+          }
+          case "session.listRequest":
+          case "archive.listRequest": return mockLists();
+          case "session.search": return mockMatches("session.matches", mockHistory, msg.query);
+          case "archive.search": return mockMatches("archive.matches", mockArchive, msg.query);
+          case "archive.delete": mockTake(mockArchive, msg.sessionId); return mockLists();
+          case "session.rename": mockStrip.forEach((x) => { if (x.id === msg.tab) x.chat.title = msg.title; }); return;
+          case "prompt.send": {
+            const x = mockStrip[place(msg.tab || mockActive)];
+            if (x) Object.assign(x.chat, { preview: msg.text || "…", updatedAt: ago(0), title: x.chat.title === "Untitled" ? (msg.text || "").slice(0, 48) : x.chat.title });
+            break; // the chat's own mock answers
+          }
         }
-        const id = msg.tab && !isPanelMessage(msg.type) && mockTabs.indexOf(msg.tab) >= 0 ? msg.tab : mockActive;
+        const id = msg.tab && !isPanelMessage(msg.type) && place(msg.tab) >= 0 ? msg.tab : mockActive;
         return mockFor(id).receive(msg);
       },
     };
@@ -7673,6 +8791,7 @@
   function handleFromMock(m) { return handle(m); }
 
   function createMock(tabId) {
+    let mockBackground = [];
     const handle = (m) => {
       const result = handleFromMock(m.tab ? m : Object.assign({ tab: tabId }, m));
       // remote control armed during a turn starts once the turn is over (the host does it on TurnReleased)
@@ -7692,12 +8811,6 @@
     function darkOrLight() {
       return (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) ? "light" : "dark";
     }
-
-    const fakeSessions = [
-      { id: "mock-1", title: "Untitled", updatedAt: new Date(Date.now() - 2 * 60000).toISOString(), preview: "Refactor the parser module" },
-      { id: "mock-2", title: "Fix diff renderer", updatedAt: new Date(Date.now() - 3 * 3600000).toISOString(), preview: "The inline diff was off by one line" },
-      { id: "mock-3", title: "Add status bar meters", updatedAt: new Date(Date.now() - 2 * 86400000).toISOString(), preview: "Session and weekly usage" },
-    ];
 
     const answerMd =
       "Here's a quick plan and a small example.\n\n" +
@@ -7815,10 +8928,12 @@
           return runTurn(msg.text);
         case "turn.stop": return onStop();
         // the host kills the command's shell → the CLI answers with a failed result (exit code 1)
-        case "tool.stop": return sendIn("tool.result", { id: msg.id, status: "error", summary: "Exit code 1" }, 150);
+        case "tool.stop":
+          sendIn("tool.result", { id: msg.id, status: "error", summary: "Exit code 1" }, 150);
+          return sendIn("permission.result", { requestId: msg.id, status: "failed" }, 160);
         case "background.stop":
-          sendIn("background.tasks", { tasks: [] }, 200);
-          return sendIn("system.note", { id: nid("n"), text: "Background tasks stopped" }, 220);
+          mockBackground = mockBackground.filter((t) => t.id !== msg.id);
+          return sendIn("background.tasks", { tasks: mockBackground }, 200);
         case "session.new": return onNew();
         case "auth.login":
           sendIn("auth.login", { state: "starting", console: !!msg.console }, 0);
@@ -7838,7 +8953,6 @@
           sendIn("auth.state", mockAccount(false, "signedOut"), 400);
           return sendIn("notify", { level: "info", message: "Signed out of Claude.", autoClose: 5000 }, 420);
         case "auth.refresh": return sendIn("auth.state", mockAccount(state.loggedIn), 100);
-        case "session.listRequest": return sendIn("session.list", { sessions: fakeSessions }, 120);
         case "manage.load": return mockManageLoad(msg.tab);
         case "manage.action": {
           // invoice-pdf: its marketplace declares an install command — confirm it first, like the real CLI
@@ -7854,13 +8968,8 @@
             message: "(mock) " + msg.action + " done", reload }, 700);
         }
         case "manage.details": return sendIn("manage.details", { id: msg.id, details: mockPluginDetails(msg.id) }, 300);
-        case "session.load": return onLoad(msg.sessionId);
-        case "session.rename": return onRename(msg);
-        case "session.delete": {
-          const i = fakeSessions.findIndex((x) => x.id === msg.sessionId);
-          if (i >= 0) fakeSessions.splice(i, 1);
-          return sendIn("session.list", { sessions: fakeSessions }, 60);
-        }
+        case "mock.frame": return sendIn("session.init", mockInit(msg.chat, true), 0);
+        case "mock.show": sendIn("session.init", mockInit(msg.chat, false), 0); return onLoad(msg.chat);
         case "theme.setMode": return onThemeMode(msg.mode);
         case "accent.set": return; // applied optimistically in the UI; mock just persists nothing
         case "syntax.set": return;
@@ -7893,17 +9002,34 @@
           const restored = (msg.paths || []).map((p, i) => ({
             path: p, added: 12 - i, removed: 3, status: "M", action: "restored",
           }));
+          const noteId = nid("rewind");
+          sendIn("rewind.undoable", { id: noteId }, 340);
           sendIn("checkpoint.restored", {
-            sha: msg.sha, scope: msg.scope, ok: true,
+            sha: msg.sha, scope: msg.scope, ok: true, noteId,
             restoredCount: restored.length, deletedCount: 0, skipped: [],
           }, 300);
           return sendIn("rewind.note", {
-            id: nid("rewind"),
+            id: noteId,
             text: "(mock) Rewound to checkpoint " + String(msg.sha).slice(0, 8) + " — "
               + restored.length + " file(s) restored"
               + (msg.scope === "both" ? "; conversation marked as discarded from this point." : "."),
             files: restored,
           }, 320);
+        }
+        case "rewind.undo":
+          if (!msg.force) return sendIn("rewind.undoConfirm", { id: msg.id, files: ["src/Program.cs"] }, 150);
+          sendIn("rewind.undone", { id: msg.id }, 100);
+          sendIn("rewind.note", { id: nid("rewind"), text: "(mock) Rewind undone — 1 file(s) back to how they were before it.",
+            files: [{ path: "src/Program.cs", added: 3, removed: 12, action: "restored" }] }, 120);
+          return sendIn("rewind.undoable", { id: null }, 140);
+        case "files.resolve": {
+          // every C#/Markdown path "exists" in the mock workspace
+          const hits = {};
+          (msg.refs || []).forEach((r) => {
+            const p = /^((?:src|docs)\/[^:#]+\.(?:cs|md)|OrderService\.cs)(?:(?::|#L)(\d+))?/.exec(r);
+            if (p) hits[r] = { path: "C:\\Projects\\SampleShop\\" + p[1].replace(/\//g, "\\"), line: Number(p[2] || 0), column: 0 };
+          });
+          return sendIn("files.resolved", { id: msg.id, hits }, 60);
         }
         case "editReview.open":
           // No real editor in the mock — simulate the user accepting the edit inline.
@@ -7918,6 +9044,11 @@
           // race guard there is no tool card for this id, so this is a harmless no-op (no "failed"
           // card); without it the racing tool.use card below would render as failed.
           return sendIn("tool.result", { id: msg.requestId, status: "error", summary: "The user answered:\n- Framework: (see answer)" }, 40);
+        case "patterns.check": // stand-in for the host's AutoApproveRisk
+          return sendIn("patterns.checked", { warnings: (msg.patterns || [])
+            .filter((p) => /^((bash|sh|cmd|powershell|pwsh|python|node)( [-/]\S+)* )?\*/.test(p))
+            .map((p) => ({ pattern: p, text: p[0] === "*" ? "Approves every command without asking."
+              : "Approves any code: \"" + p.split(" ")[0] + "\" runs whatever takes the place of the *." })) }, 20);
         case "permission.approveAlways":
           sendIn("system.note", { id: nid("note"), text: "(mock) Added auto-approve pattern" }, 40);
           return onDecision({ requestId: msg.requestId, behavior: "allow" });
@@ -7925,7 +9056,7 @@
         case "attach.context": return sched(() => addAttachment("src/ (folder)"), 150);
         case "attach.browse": return sched(() => addAttachment("notes.md"), 150);
         case "clipboard.paste": return sched(() => addAttachment("pasted-image.png"), 150);
-        case "files.listRequest": return sendIn("files.list", { files: [
+        case "files.search": return sendIn("files.matches", { id: msg.id, files: [
           { path: ".gitattributes", isDir: false },
           { path: ".github", isDir: true },
           { path: ".github/copilot-instructions.md", isDir: false },
@@ -7936,7 +9067,9 @@
           { path: "Assets/Bakery/BakeryProjectSettings.cs", isDir: false },
           { path: "src/Program.cs", isDir: false },
           { path: "docs/NOTES.md", isDir: false },
-        ] }, 150);
+          { path: "docs/Release Notes", isDir: true },
+          { path: "docs/Release Notes/Spring sale.md", isDir: false },
+        ].filter((f) => f.path.toLowerCase().indexOf(String(msg.query).toLowerCase()) >= 0) }, 40);
         // Mock preview payloads so the inline image/text previews (and the image lightbox) can be
         // exercised in index.html. The image is a generated SVG — zooming it shows crisp edges, which
         // makes it obvious whether the lightbox transform is applied.
@@ -8021,8 +9154,8 @@
     }
     function onRemoteStart() {
       mockRemote = true;
-      const url = "https://claude.ai/code/session_01AstrogatorDemoSession42";
-      const base = { inTerminal: false, canOpenTerminal: true, canPrompt: true };
+      const url = "https://claude.ai/code/session_01AstrogatorDemoSession" + (tabId === "t1" ? "42" : "-" + tabId);
+      const base = { tab: tabId, inTerminal: false, canOpenTerminal: true, canPrompt: true };
       mockMirror = null;
       sendIn("remote.state", Object.assign({ state: "starting" }, base), 100);
       sendIn("remote.state", Object.assign({ state: "ready", message: "Connecting to Remote Control…", activity: "idle" }, base), 600);
@@ -8081,9 +9214,10 @@
       sendIn("auth.login", { state: "done", message: "Signed in as dev@sampleshop.example." }, 950);
     }
 
-    function onRename(msg) {
-      const s = fakeSessions.find((x) => x.id === msg.sessionId);
-      if (s) s.title = msg.title;
+    function mockInit(c, transcriptFollows) {
+      return { sessionId: c.id, title: c.title, transcriptFollows, model: state.model, effort: state.effort, planMode: false,
+        ultracode: state.ultracode, permissionMode: state.permissionMode, cwd: "C:/src/SampleShop", tokens: 0,
+        limits: mockLimits(12, 34), plan: "Team Plan" };
     }
 
     function onReady() {
@@ -8130,8 +9264,7 @@
       }, 30);
     }
 
-    function onLoad(sessionId) {
-      const s = fakeSessions.find((x) => x.id === sessionId) || fakeSessions[0];
+    function onLoad(s) {
       sendIn("transcript.load", {
         sessionId: s.id, title: s.title,
         messages: [
@@ -8139,7 +9272,7 @@
             attachments: [{ name: "NdjsonParser.cs", path: "C:/repo/Core/NdjsonParser.cs" }, { name: "OrderService.cs:42-58", path: "C:/src/SampleShop/Services/OrderService.cs#L42-58" },
               // image attachment → inline preview + clickable lightbox
               { name: "screenshot.png", path: "C:/repo/docs/screenshot.png" }] },
-          { role: "assistant", id: "a1", text: "Sure! It reads **NDJSON** and emits domain events.\n\n| Event | Maps to | Streamed |\n| --- | --- | :-: |\n| `text_delta` | assistant.delta | yes |\n| `tool_use` | tool.use | no |\n| `result` | turn.result | no |\n\n```json\n{ \"type\": \"text_delta\", \"text\": \"hi\" }\n```", ts: Date.now() },
+          { role: "assistant", id: "a1", text: "## How the parser works\n\nIt reads **NDJSON** and emits domain events — see `src/NdjsonParser.cs:42` and [the notes](docs/NOTES.md#L12).\n\n1. Read one line\n   - skip blank lines\n   - keep unknown events\n2. Map it to an event\n\n> A line is always a complete JSON object.\n\n### Events\n\n| Event | Maps to | Streamed |\n| --- | --- | :-: |\n| `text_delta` | assistant.delta | yes |\n| `tool_use` | tool.use | no |\n| `result` | turn.result | no |\n\n```json\n{ \"type\": \"text_delta\", \"text\": \"hi\" }\n```", ts: Date.now() },
         ],
       }, 100);
     }
@@ -8418,8 +9551,9 @@
         sendIn("context.usage", { usage: mockContextUsage() }, 250);
         // the CLI delivers its next-prompt prediction a few seconds after the result
         sendIn("prompt.suggestion", { text: "run the program", sessionId: state.sessionId }, 1500);
-        // a background task outlives the turn (bar above the composer, stop button → background.stop)
-        sendIn("background.tasks", { tasks: [{ id: "bg-mock", description: "Tail the API log (dotnet watch)" }] }, 300);
+        // a background task and a background agent outlive the turn (lists above the composer, stop button → background.stop)
+        mockBackground = [{ id: "bg-mock", kind: "task", description: "Tail the API log (dotnet watch)" }, { id: "bg-agent", kind: "agent", description: "Review the checkout tests" }];
+        sendIn("background.tasks", { tasks: mockBackground }, 300);
       }, delay + 140);
     }
 
@@ -8464,7 +9598,7 @@
 
     function onDecision(msg) {
       if (msg.behavior === "deny")
-        sendIn("system.note", { id: nid("n"), text: "Permission denied by user" }, 0); // decision #20
+        sendIn("system.note", { id: nid("n"), text: "Permission denied by user" + (msg.reason ? ": “" + msg.reason + "”" : "") }, 0); // decision #20
       // close the working/permission state and continue (per-request continuation)
       const r = pendingResolvers[msg.requestId];
       if (r) { delete pendingResolvers[msg.requestId]; r(msg.behavior); }

@@ -44,8 +44,6 @@ namespace CodeAstrogator.Core
             var stderr = new StringBuilder();
             var psi = new ProcessStartInfo
             {
-                FileName = exe,
-                Arguments = string.Join(" ", command.Args.Select(ClaudeCliProcessHost.Quote)),
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
@@ -54,6 +52,7 @@ namespace CodeAstrogator.Core
                 StandardOutputEncoding = Encoding.UTF8,
                 StandardErrorEncoding = Encoding.UTF8,
             };
+            CliStart.Apply(psi, exe, string.Join(" ", command.Args.Select(ClaudeCliProcessHost.Quote)));
             if (!string.IsNullOrEmpty(command.WorkingDirectory))
                 psi.WorkingDirectory = command.WorkingDirectory;
 

@@ -7,6 +7,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Data;
+using CodeAstrogator.Core;
 using CodeAstrogator.Options;
 using CodeAstrogator.Services;
 using Microsoft.VisualStudio.PlatformUI;
@@ -42,10 +43,17 @@ namespace CodeAstrogator.ToolWindows
         private readonly ObservableCollection<PatternItem> _patterns = new ObservableCollection<PatternItem>();
         private readonly DataGrid _autoApprove;
         private readonly Button _removePattern;
+        private readonly TextBlock _patternWarning = new TextBlock
+        {
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 6, 0, 0),
+            Visibility = Visibility.Collapsed,
+        };
         private readonly ComboBox _userColor;      // preset name or a typed #hex
         private readonly ComboBox _bubbleIntensity;
         private readonly CheckBox _colorBlindDiffs;
         private readonly CheckBox _messageTimestamps;
+        private readonly CheckBox _rocketStage;
         private readonly ObservableCollection<string> _customFonts = new ObservableCollection<string>(); // file names
         private readonly ComboBox _uiFont;    // items: FontChoice
         private readonly ComboBox _uiScale;   // items: "0.7×" … "1.5×"
@@ -92,7 +100,11 @@ namespace CodeAstrogator.ToolWindows
         /// <summary>"Check now" button + result line per check kind ("notice", "update", "models").</summary>
         private readonly Dictionary<string, CheckNowUi> _checkUi = new Dictionary<string, CheckNowUi>();
         private readonly TextBox _promptTimeout;
-        private readonly ComboBox _historyRetention;
+        private readonly ComboBox _archiveAfter;
+        private readonly ComboBox _deleteAfter;     // Claude Code's cleanupPeriodDays, not one of our options
+        private readonly TextBlock _deleteAfterHint;
+        private int _deleteDaysAsRead;
+        private int _archiveDaysChosen;             // kept while a shorter delete period limits what is offered
         private readonly ComboBox _pastedRetention;
         private readonly CheckBox _checkpoints;
         private readonly ComboBox _checkpointRetention;
@@ -151,6 +163,10 @@ namespace CodeAstrogator.ToolWindows
             _exePath = MakeTextBox();
             _removePattern = MakeButton("Remove", minWidth: 90);
             _autoApprove = MakeItemGrid(_patterns, "Command / tool pattern", _removePattern);
+            // while typing, too; deferred, so that the binding has taken over the text
+            _autoApprove.AddHandler(System.Windows.Controls.Primitives.TextBoxBase.TextChangedEvent,
+                new TextChangedEventHandler((_, __) => QueuePatternWarning()));
+            _patterns.CollectionChanged += (_, __) => QueuePatternWarning();
             _removeExtension = MakeButton("Remove", minWidth: 90);
             _checkpointExtensions = MakeItemGrid(_extensions, "File extension (e.g. .exe)", _removeExtension);
             _removeFont = MakeButton("Remove", minWidth: 90);
@@ -169,7 +185,9 @@ namespace CodeAstrogator.ToolWindows
                 + "and in the inline editor review (instead of green and red)", new Thickness(0, 8, 0, 0));
             _messageTimestamps = MakeCheck("Always show date and time on messages (otherwise only when you hover over one)",
                 new Thickness(0, 8, 0, 0));
-            _restore = MakeCheck("Restore the last session when the chat window opens", new Thickness(0, 8, 0, 0));
+            _rocketStage = MakeCheck("Show the rocket and the astronaut above the input (off = a plain line while Claude works)",
+                new Thickness(0, 8, 0, 0));
+            _restore = MakeCheck("Open the last chat when the chat window opens (off = start with a new one)", new Thickness(0, 8, 0, 0));
             _promptSuggestions = MakeCheck("Suggest the next prompt after each turn (shown as grey text in the empty input; Tab takes it over). Costs one extra, mostly cached request per turn", new Thickness(0, 8, 0, 0));
             _toasts = MakeCheck("Show a Windows notification when Claude finishes a turn or needs you (a permission prompt, a question, a plan to approve). Clicking it brings Visual Studio to the front", new Thickness(0, 8, 0, 0));
             _toastsInactiveOnly = MakeCheck("Only while Visual Studio is not the active window", new Thickness(20, 6, 0, 0));
@@ -187,7 +205,19 @@ namespace CodeAstrogator.ToolWindows
             _promptTimeout = MakeTextBox();
             _promptTimeout.HorizontalAlignment = HorizontalAlignment.Left;
             _promptTimeout.MinWidth = 80;
-            _historyRetention = MakeRetentionCombo();
+            _archiveAfter = MakeCombo();
+            _deleteAfter = MakeCombo();
+            _deleteAfterHint = Hint("");
+            _deleteAfter.SelectionChanged += (_, __) =>
+            {
+                if (!_loading)
+                    ShowArchiveChoices();
+            };
+            _archiveAfter.SelectionChanged += (_, __) =>
+            {
+                if (!_loading && _archiveAfter.SelectedItem is DayChoice choice)
+                    _archiveDaysChosen = choice.Days;
+            };
             _pastedRetention = MakeRetentionCombo();
             var gitAvailable = Core.GitCheckpointService.IsGitAvailable();
             _checkpoints = MakeCheck(
@@ -226,7 +256,8 @@ namespace CodeAstrogator.ToolWindows
                 Labeled("Color of your messages (a preset, or type a hex color like #4f8cf0):", _userColor),
                 Labeled("Message bubble tint:", _bubbleIntensity),
                 _colorBlindDiffs,
-                _messageTimestamps));
+                _messageTimestamps,
+                _rocketStage));
             left.Children.Add(Section("Fonts",
                 FontRow("UI", _uiFont, _uiScale),
                 FontRow("Code", _codeFont, _codeScale),
@@ -241,9 +272,9 @@ namespace CodeAstrogator.ToolWindows
             middle.Children.Add(Section("Behavior",
                 _restore, _promptSuggestions, _toasts, _toastsInactiveOnly, _autoAdd, _includeLines, _activeFileDefault));
             middle.Children.Add(Section("History & storage",
-                Labeled(
-                    "Automatically delete chat history older than (by last activity; \"Never\" keeps it forever):",
-                    _historyRetention),
+                Labeled("Move chats from the history to the archive after (without activity):", _archiveAfter),
+                Labeled("Delete chats for good after:", _deleteAfter),
+                _deleteAfterHint,
                 Labeled(
                     "Automatically delete pasted images older than (files under …\\CodeAstrogator\\pasted):",
                     _pastedRetention)));
@@ -252,6 +283,7 @@ namespace CodeAstrogator.ToolWindows
                     "Auto-approve patterns (* = wildcard) — matching Bash/PowerShell commands and MCP tools "
                     + "skip the permission prompt. The \"Always\" button on a prompt adds the command/tool here.",
                     _autoApprove),
+                _patternWarning,
                 GridButtons(_autoApprove, _patterns, _removePattern),
                 Labeled(
                     $"Prompt timeout — how long a permission prompt / question waits for your answer "
@@ -342,8 +374,27 @@ namespace CodeAstrogator.ToolWindows
             WireLiveApply();
         }
 
+#pragma warning disable VSTHRD001, VSTHRD110 // a plain UI refresh in this window
+        private void QueuePatternWarning() => Dispatcher.BeginInvoke(
+            new Action(UpdatePatternWarning), System.Windows.Threading.DispatcherPriority.Background);
+#pragma warning restore VSTHRD001, VSTHRD110
+
+        /// <summary>Names the patterns that approve far more than they look like (<see cref="AutoApproveRisk"/>).</summary>
+        private void UpdatePatternWarning()
+        {
+            var warnings = _patterns.Select(p => (p.Pattern ?? "").Trim()).Distinct(StringComparer.OrdinalIgnoreCase)
+                .Select(p => new { Pattern = p, Text = AutoApproveRisk.Warn(p) })
+                .Where(w => w.Text != null).ToList();
+            var lines = warnings.Take(4).Select(w => "\u26A0 " + w.Pattern + " \u2014 " + w.Text).ToList();
+            if (warnings.Count > 4)
+                lines.Add("\u2026 and " + (warnings.Count - 4) + " more");
+            _patternWarning.Text = string.Join(Environment.NewLine, lines);
+            _patternWarning.Visibility = lines.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+
         private void Load(AstrogatorOptions o)
         {
+            ThreadHelper.ThrowIfNotOnUIThread();
             _loading = true;
             try
             {
@@ -357,6 +408,7 @@ namespace CodeAstrogator.ToolWindows
 
         private void LoadControls(AstrogatorOptions o)
         {
+            ThreadHelper.ThrowIfNotOnUIThread();
             _exePath.Text = o.ClaudeExecutablePath ?? "";
             _patterns.Clear();
             foreach (var line in o.AutoApprovePatterns ?? new System.Collections.Generic.List<string>())
@@ -376,6 +428,7 @@ namespace CodeAstrogator.ToolWindows
             _bubbleIntensity.SelectedItem = BubbleLabels[Array.IndexOf(AstrogatorOptions.BubbleIntensities, bubble)];
             _colorBlindDiffs.IsChecked = o.ColorBlindDiffs;
             _messageTimestamps.IsChecked = o.ShowMessageTimestamps;
+            _rocketStage.IsChecked = o.ShowRocketStage;
             _customFonts.Clear();
             foreach (var font in o.CustomFonts ?? new List<string>())
             {
@@ -402,7 +455,7 @@ namespace CodeAstrogator.ToolWindows
             _modelCatalogFetch.IsChecked = o.ModelCatalogFetchEnabled;
             _autoUpdate.IsChecked = o.AutoUpdateEnabled;
             _promptTimeout.Text = AstrogatorOptions.ClampPromptTimeoutMinutes(o.PromptTimeoutMinutes).ToString();
-            SelectRetention(_historyRetention, o.HistoryRetentionDays);
+            LoadChatLifetime(o.ArchiveAfterDays);
             SelectRetention(_pastedRetention, o.PastedRetentionDays);
             _checkpoints.IsChecked = o.CheckpointsEnabled;
             SelectRetention(_checkpointRetention, o.CheckpointRetentionDays);
@@ -505,7 +558,7 @@ namespace CodeAstrogator.ToolWindows
                 AutoUpdateEnabled = _autoUpdate.IsChecked == true,
                 AutoUpdateDecided = true,
                 PromptTimeoutMinutes = ParsePromptTimeout(_promptTimeout.Text),
-                HistoryRetentionDays = SelectedRetention(_historyRetention),
+                ArchiveAfterDays = _archiveDaysChosen,
                 PastedRetentionDays = SelectedRetention(_pastedRetention),
                 CheckpointsEnabled = _checkpoints.IsChecked == true,
                 CheckpointsDecided = true, // deciding it here also silences the consent popup
@@ -529,13 +582,106 @@ namespace CodeAstrogator.ToolWindows
                     Math.Max(0, Array.IndexOf(BubbleLabels, _bubbleIntensity.SelectedItem as string ?? "Normal"))],
                 ColorBlindDiffs = _colorBlindDiffs.IsChecked == true,
                 ShowMessageTimestamps = _messageTimestamps.IsChecked == true,
+                ShowRocketStage = _rocketStage.IsChecked == true,
                 ChatFont = SelectedFontId(_uiFont),
                 ChatFontScale = SelectedScale(_uiScale),
                 CodeFont = SelectedFontId(_codeFont),
                 CodeFontScale = SelectedScale(_codeScale),
                 CustomFonts = _customFonts.ToList(),    // added/removed here (Fonts section)
             };
+            if (!preview)
+                SaveDeletePeriod(); // before the options: applying them tidies up the chats
             _package.UpdateOptions(updated, preview);
+        }
+
+        // ── how long chats live ──────────────────────────────────────────────
+
+        private sealed class DayChoice
+        {
+            public DayChoice(int days, bool never)
+            {
+                Days = days;
+                _label = never ? "Never" : days == 1 ? "1 day" : days + " days";
+            }
+            private readonly string _label;
+            public int Days { get; }
+            public override string ToString() => _label;
+        }
+
+        /// <summary>Shows Claude Code's own delete period (<see cref="Core.ChatCleanupSettings"/>) and ours for the archive.</summary>
+        private void LoadChatLifetime(int archiveAfterDays)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            var state = Core.ChatCleanupSettings.Read(_package.GetSolutionDirectory());
+            _deleteDaysAsRead = state.EffectiveDays;
+            _archiveDaysChosen = archiveAfterDays;
+            _deleteAfter.Items.Clear();
+            foreach (var days in Core.ChatCleanupSettings.DeleteDayChoices.Concat(new[] { state.EffectiveDays }).Distinct().OrderBy(d => d))
+            {
+                // several "never" values would look the same
+                if (Core.ChatCleanupSettings.IsNever(days) && days != state.EffectiveDays && Core.ChatCleanupSettings.IsNever(state.EffectiveDays))
+                    continue;
+                var choice = new DayChoice(days, Core.ChatCleanupSettings.IsNever(days));
+                _deleteAfter.Items.Add(choice);
+                if (days == state.EffectiveDays)
+                    _deleteAfter.SelectedItem = choice;
+            }
+            _deleteAfter.IsEnabled = state.OverrideScope == null;
+            _deleteAfterHint.Text = state.OverrideScope == null
+                ? "This is Claude Code's own setting (cleanupPeriodDays in ~/.claude/settings.json): it applies to the terminal "
+                    + "and to all your projects. Chats that Claude Code has deleted disappear here, too."
+                : "Set by the " + state.OverrideScope + " settings of Claude Code (cleanupPeriodDays), which win over yours — it can "
+                    + "only be changed there. Chats that Claude Code has deleted disappear here, too.";
+            ShowArchiveChoices();
+        }
+
+        /// <summary>Offers only archive periods shorter than the delete period, and selects the one in effect.</summary>
+        private void ShowArchiveChoices()
+        {
+            var wasLoading = _loading;
+            _loading = true; // filling the list is not a choice
+            try
+            {
+                var deleteDays = (_deleteAfter.SelectedItem as DayChoice)?.Days ?? _deleteDaysAsRead;
+                var effective = Core.ChatCleanupSettings.EffectiveArchiveDays(_archiveDaysChosen, deleteDays);
+                _archiveAfter.Items.Clear();
+                foreach (var days in Core.ChatCleanupSettings.ArchiveChoicesFor(deleteDays))
+                {
+                    var choice = new DayChoice(days, never: days == 0);
+                    _archiveAfter.Items.Add(choice);
+                    if (days == effective)
+                        _archiveAfter.SelectedItem = choice;
+                }
+            }
+            finally
+            {
+                _loading = wasLoading;
+            }
+        }
+
+        /// <summary>Writes a changed delete period to Claude Code's settings. Only when the window closes with "Done": it
+        /// deletes chats, so a value the dropdown merely passes must never get there.</summary>
+        private void SaveDeletePeriod()
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            if (!_deleteAfter.IsEnabled || !(_deleteAfter.SelectedItem is DayChoice choice) || choice.Days == _deleteDaysAsRead)
+                return;
+            string? problem = null;
+            try
+            {
+                if (!Core.ChatCleanupSettings.WriteUser(choice.Days))
+                    problem = "the file is not valid JSON.";
+            }
+            catch (Exception ex)
+            {
+                problem = ex.Message;
+            }
+            if (problem == null)
+                _deleteDaysAsRead = choice.Days;
+            else
+                MessageBox.Show( // no owner: this window is closed already
+                    "\"Delete chats for good after\" could not be saved to Claude Code's settings (~/.claude/settings.json): " + problem,
+                    "Code Astrogator", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
 
         /// <summary>A control changed: apply once the user pauses (a dropdown scrolled with the arrow keys or
@@ -554,9 +700,9 @@ namespace CodeAstrogator.ToolWindows
         private void WireLiveApply()
         {
             foreach (var combo in new[] { _userColor, _bubbleIntensity, _uiFont, _uiScale, _codeFont, _codeScale,
-                         _historyRetention, _pastedRetention, _checkpointRetention, _checkpointFilterMode })
+                         _archiveAfter, _deleteAfter, _pastedRetention, _checkpointRetention, _checkpointFilterMode })
                 combo.SelectionChanged += (_, __) => ScheduleApply();
-            foreach (var check in new[] { _colorBlindDiffs, _messageTimestamps, _restore, _promptSuggestions, _toasts, _toastsInactiveOnly, _autoAdd, _includeLines,
+            foreach (var check in new[] { _colorBlindDiffs, _messageTimestamps, _rocketStage, _restore, _promptSuggestions, _toasts, _toastsInactiveOnly, _autoAdd, _includeLines,
                          _activeFileDefault, _noticeFetch, _updateCheck, _autoUpdate, _modelCatalogFetch, _checkpoints })
             {
                 check.Checked += (_, __) => ScheduleApply();

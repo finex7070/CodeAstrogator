@@ -23,7 +23,9 @@ namespace CodeAstrogator.Bridge
         // names of the skills the last turn's session loaded (system/init) — marks which skills are in use
         private volatile IReadOnlyList<string>? _loadedSkills;
         // one in-flight load per tab; a second request for the same tab waits for nothing and is dropped
-        private readonly HashSet<string> _loading = new HashSet<string>(StringComparer.Ordinal);
+        /// <summary>Lists being read; true = asked for again meanwhile (a second switch was flipped), so what is being
+        /// read may be out of date already.</summary>
+        private readonly Dictionary<string, bool> _loading = new Dictionary<string, bool>(StringComparer.Ordinal);
 
         public ManagementPanel(CodeAstrogatorPackage package, Action<JObject> post)
         {
@@ -218,7 +220,7 @@ namespace CodeAstrogator.Bridge
         {
             if (string.IsNullOrEmpty(workspace) || string.IsNullOrEmpty(name))
                 return Done(false, "Open the solution or folder the server belongs to.");
-            var ok = ClaudeMcpClient.SetProjectApproval(workspace, name, approve);
+            var ok = ClaudeMcpClient.SetProjectApproval(workspace!, name, approve);
             return Done(ok, ok ? "" : "The settings file could not be written (is it valid JSON?).", "mcp");
         }
 
@@ -227,7 +229,9 @@ namespace CodeAstrogator.Bridge
             ThreadHelper.ThrowIfNotOnUIThread();
             lock (_loading)
             {
-                if (!_loading.Add(tab))
+                var running = _loading.ContainsKey(tab);
+                _loading[tab] = running;
+                if (running)
                     return;
             }
             var workspace = _package.GetSolutionDirectory(); // UI-thread only — read before going off it
@@ -359,8 +363,17 @@ namespace CodeAstrogator.Bridge
                 }
                 finally
                 {
+                    bool again;
                     lock (_loading)
+                    {
+                        again = _loading[tab];
                         _loading.Remove(tab);
+                    }
+                    if (again)
+                    {
+                        await _package.JoinableTaskFactory.SwitchToMainThreadAsync();
+                        Load(tab);
+                    }
                 }
             }).Task.Forget();
         }

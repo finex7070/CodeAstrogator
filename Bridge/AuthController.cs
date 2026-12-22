@@ -24,6 +24,7 @@ namespace CodeAstrogator.Bridge
         private readonly Func<string?> _busyReason;     // why signing out must wait (a turn / remote session runs)
         private readonly Action _onAccountChanged;      // signed in / out → usage meters, plan label, …
         private ClaudeLoginProcess? _login;             // UI thread
+        private bool _console; // which account the dialog is signing in to
         private int _statusSeq;                         // newest status probe wins
         private bool _disposed;
 
@@ -128,6 +129,7 @@ namespace CodeAstrogator.Bridge
         internal void StartLogin(bool console)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
+            _console = console;
             CancelLogin(silent: true); // a restart (e.g. switched to the Console login) replaces the running one
             var exe = ClaudeExecutableLocator.Locate(_package.GetOptions().ClaudeExecutablePath);
             if (exe == null)
@@ -206,11 +208,11 @@ namespace CodeAstrogator.Bridge
         private void SubmitCode(string code)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-            var login = _login;
-            if (login == null)
-                return;
-            if (login.SubmitCode(code))
-                PostLogin("verifying", false);
+            // the CLI ends after a wrong code — answer in any case, else the dialog waits for good
+            if (_login?.SubmitCode(code) != true)
+                PostLogin("error", _console, message: "This sign-in has ended. Click \"Try again\" to get a new link and code.");
+            else
+                PostLogin("verifying", _console);
         }
 
         private void CancelLogin(bool silent = false)

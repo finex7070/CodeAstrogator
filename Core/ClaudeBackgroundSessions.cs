@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -39,6 +40,18 @@ namespace CodeAstrogator.Core
     /// </summary>
     public static class ClaudeBackgroundSessions
     {
+        /// <summary>Which of the session files written since the remote start belong to the ended remote session: the one
+        /// with its id. Without an id (the old console way) everything that no other tab owns.</summary>
+        internal static IReadOnlyList<string> SelectRemoteSessionFiles(IEnumerable<string> files, string? remoteSessionId,
+            IReadOnlyCollection<string> otherTabsSessions) =>
+            files.Where(file =>
+            {
+                var id = System.IO.Path.GetFileNameWithoutExtension(file);
+                return string.IsNullOrEmpty(remoteSessionId)
+                    ? !otherTabsSessions.Contains(id, StringComparer.OrdinalIgnoreCase)
+                    : string.Equals(id, remoteSessionId, StringComparison.OrdinalIgnoreCase);
+            }).ToList();
+
         /// <summary>Output and exit code of one short CLI call.</summary>
         public sealed class CliRun
         {
@@ -152,8 +165,6 @@ namespace CodeAstrogator.Core
             var output = new StringBuilder();
             var psi = new ProcessStartInfo
             {
-                FileName = exe,
-                Arguments = arguments,
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
@@ -162,6 +173,7 @@ namespace CodeAstrogator.Core
                 StandardOutputEncoding = Encoding.UTF8,
                 StandardErrorEncoding = Encoding.UTF8,
             };
+            CliStart.Apply(psi, exe, arguments);
             if (!string.IsNullOrEmpty(workingDirectory))
                 psi.WorkingDirectory = workingDirectory;
 

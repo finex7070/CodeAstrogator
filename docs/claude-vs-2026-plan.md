@@ -196,6 +196,8 @@ Popovers (`+`, `/`, `Model·Mode`) and the history panel open as **overlapping, 
 ## 5. Component specification
 
 ### 5.1 Header
+> Since 2.0.0 the header shows the latest chats, the history, "New chat" and the archive — see NOTES "Chat strip, history and archive".
+
 - **Title (left):** shows the `title` of the active session (default "Untitled"). Single-line, ellipsis on overflow. Click → renamable inline (sends `session.rename` later; in v1 optional, otherwise read-only).
 - **History button (right, clock icon, round/ghost):** opens the **history panel** as a dropdown below the button. On open send `session.listRequest`. Panel lists `sessions` (title, relative timestamp, short preview). Click → `session.load` + close panel. Active session marked.
 - **New-chat button (right, `⊕` round/ghost):** sends `session.new`. The UI immediately switches optimistically to the empty state with title "Untitled" (host confirms via `session.init`).

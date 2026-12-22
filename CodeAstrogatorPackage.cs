@@ -153,16 +153,12 @@ namespace CodeAstrogator
         }
 
         /// <summary>Kicks off the best-effort on-disk cleanup (old chat history, pasted images and file
-        /// checkpoints) on a background thread, using the current retention settings. No-op when all of
-        /// them are "keep forever".</summary>
+        /// checkpoints) on a background thread, using the current retention settings.</summary>
         private void RunRetentionCleanup()
         {
-            var historyDays = _options.HistoryRetentionDays;
             var pastedDays = _options.PastedRetentionDays;
             var checkpointDays = _options.CheckpointRetentionDays;
-            if (historyDays <= 0 && pastedDays <= 0 && checkpointDays <= 0)
-                return;
-            _ = Task.Run(() => RetentionService.Cleanup(historyDays, pastedDays, checkpointDays));
+            _ = Task.Run(() => RetentionService.Cleanup(pastedDays, checkpointDays));
         }
 
         private void ShowChatWindow(object sender, EventArgs e)
@@ -320,7 +316,61 @@ namespace CodeAstrogator
             return copy;
         }
 
-        /// <summary>Persists the current snapshot. UI thread. Used by the gear popover writes.</summary>
+        /// <summary>Takes over what other VS windows have saved since this one read the settings. UI thread.</summary>
+        private void ReloadOptions()
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            if (_store == null)
+                return;
+            try
+            {
+                var before = AstrogatorSettingsStore.ToValues(_options);
+                Copy(from: _store.Read(), to: _options);
+                var none = new List<string>();
+                if (AstrogatorSettingsStore.Changes(before, AstrogatorSettingsStore.ToValues(_options), _ => none, _ => true).Count == 0)
+                    return;
+            }
+            catch (Exception ex)
+            {
+                RecordSettingsError("Reading settings failed: " + ex);
+                return;
+            }
+            OptionsChanged?.Invoke();
+        }
+
+        /// <summary>Before a turn: an auto-approve pattern removed in another VS window must stop working here as
+        /// well (and a new one works here, too). UI thread.</summary>
+        internal void ReloadAutoApprovePatterns()
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            try
+            {
+                if (_store != null)
+                    _options.AutoApprovePatterns = _store.RefreshAutoApprovePatterns();
+            }
+            catch (Exception ex)
+            {
+                RecordSettingsError("Reading settings failed: " + ex);
+            }
+        }
+
+        /// <summary>The user's fonts this window or any other one has in its list (their files must be kept).
+        /// Null = can't tell. UI thread.</summary>
+        internal List<string>? FontsInUse()
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            try
+            {
+                return _store?.StoredCustomFonts().Concat(_options.CustomFonts ?? new List<string>()).ToList();
+            }
+            catch (Exception ex)
+            {
+                RecordSettingsError("Reading settings failed: " + ex);
+                return null;
+            }
+        }
+
+        /// <summary>Persists what changed in the current snapshot. UI thread. Used by the gear popover writes.</summary>
         internal void SaveOptions()
         {
             ThreadHelper.ThrowIfNotOnUIThread();
@@ -350,6 +400,7 @@ namespace CodeAstrogator
             to.UserMessageColor = from.UserMessageColor ?? "";
             to.ColorBlindDiffs = from.ColorBlindDiffs;
             to.ShowMessageTimestamps = from.ShowMessageTimestamps;
+            to.ShowRocketStage = from.ShowRocketStage;
             to.BubbleIntensity = AstrogatorOptions.NormalizeBubbleIntensity(from.BubbleIntensity);
             to.CustomFonts = (from.CustomFonts ?? new List<string>()).Where(f => !string.IsNullOrWhiteSpace(f))
                 .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
@@ -378,7 +429,7 @@ namespace CodeAstrogator
             to.VerbosityString = from.VerbosityString ?? "normal";
             to.ReviewEditsInEditor = from.ReviewEditsInEditor;
             to.ReviewEditsAtTurnEnd = from.ReviewEditsAtTurnEnd;
-            to.HistoryRetentionDays = AstrogatorOptions.ClampRetentionDays(from.HistoryRetentionDays);
+            to.ArchiveAfterDays = AstrogatorOptions.ClampRetentionDays(from.ArchiveAfterDays);
             to.PastedRetentionDays = AstrogatorOptions.ClampRetentionDays(from.PastedRetentionDays);
             to.CheckpointsEnabled = from.CheckpointsEnabled;
             to.CheckpointsDecided = from.CheckpointsDecided;
@@ -411,6 +462,7 @@ namespace CodeAstrogator
         internal void OpenOptions()
         {
             ThreadHelper.ThrowIfNotOnUIThread();
+            ReloadOptions(); // show what is saved, not what this window last knew
             var window = new AstrogatorSettingsWindow(this, _options);
             window.ShowModal(); // changes apply live; Cancel/Esc reverts, Done/X keeps (AstrogatorSettingsWindow)
         }

@@ -193,6 +193,11 @@ namespace CodeAstrogator.Editor
                     int delCount = hunk.DeletedLines.Count;
                     if (delCount == 0)
                         continue; // pure insertion → nothing removed → no ghosts
+                    if (hunk.IsPastEnd(lineCount))
+                    {
+                        Add(_spaceBelow, lineCount - 1, delCount);
+                        continue;
+                    }
                     int newAnchor0 = Clamp(hunk.AppliedAnchorLine - 1, 0, lineCount - 1);
                     Add(_spaceAbove, newAnchor0, delCount);
                 }
@@ -486,9 +491,11 @@ namespace CodeAstrogator.Editor
             }
 
             // 2) red ghost "deleted" lines in the reserved space above the added block (or, for a pure
-            //    deletion, above the line the removed block now sits before)
-            ITextViewLine? attachLine = firstAddLine ?? VisibleLine(newAnchor0, snapshot);
-            double ghostTop = attachLine != null ? attachLine.TextTop - delCount * _view.LineHeight : double.NaN;
+            //    deletion, above the line the removed block now sits before — below the last line when there is none)
+            bool pastEnd = hunk.IsPastEnd(snapshot.LineCount);
+            ITextViewLine? attachLine = firstAddLine ?? VisibleLine(pastEnd ? snapshot.LineCount - 1 : newAnchor0, snapshot);
+            double ghostTop = attachLine == null ? double.NaN
+                : pastEnd ? attachLine.TextBottom : attachLine.TextTop - delCount * _view.LineHeight;
             SnapshotSpan anchorSpan = attachLine?.Extent ?? default;
             double left = attachLine?.TextLeft ?? _view.ViewportLeft;
             if (delCount > 0 && attachLine != null && !double.IsNaN(ghostTop))

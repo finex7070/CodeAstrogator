@@ -25,6 +25,8 @@ namespace CodeAstrogator.Services
         public string? Url => null;
         public string? SessionId => null;
         public string? Activity => null;
+        public string? BackgroundId => null;
+        public bool RunsInConsole => true;
         public bool CanOpenTerminal => false;
         public event Action? Changed { add { } remove { } }
         public void OpenTerminal() { }

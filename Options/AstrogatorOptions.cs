@@ -52,6 +52,9 @@ namespace CodeAstrogator.Options
         /// <summary>Show each message's date + time on the bubble itself, not only on hover (settings window).</summary>
         public bool ShowMessageTimestamps { get; set; }
 
+        /// <summary>The rocket and the astronaut above the input (settings window); off = a plain line while a turn runs.</summary>
+        public bool ShowRocketStage { get; set; } = true;
+
         /// <summary>How strongly message bubbles are tinted: <c>off</c> | <c>subtle</c> | <c>normal</c> | <c>strong</c>.</summary>
         public string BubbleIntensity { get; set; } = "normal";
         public static readonly string[] BubbleIntensities = { "off", "subtle", "normal", "strong" };
@@ -199,10 +202,10 @@ namespace CodeAstrogator.Options
         /// there) instead of the CLI's own auto-accept.</summary>
         public bool ReviewEditsAtTurnEnd { get; set; } = false;
 
-        /// <summary>Auto-delete chat-history sessions whose last activity is older than this many days.
-        /// Runs on VS startup and whenever the settings are saved, and is also enforced when a
-        /// workspace's history is loaded. <c>0</c> = keep forever (no time-based cleanup). Default 90.</summary>
-        public int HistoryRetentionDays { get; set; } = 90;
+        /// <summary>Move chats from the history to the archive after this many days without activity; <c>0</c> = never.
+        /// Always shorter than Claude Code's own <c>cleanupPeriodDays</c>, which decides when chats are deleted — what
+        /// counts is <c>Core.ChatCleanupSettings.EffectiveArchiveDays</c>. Default 7.</summary>
+        public int ArchiveAfterDays { get; set; } = 7;
 
         /// <summary>Auto-delete pasted-image files (…\CodeAstrogator\pasted) older than this many days.
         /// Runs on VS startup and whenever the settings are saved. <c>0</c> = keep forever. Default 30.</summary>
@@ -222,8 +225,7 @@ namespace CodeAstrogator.Options
 
         /// <summary>Auto-delete file checkpoints older than this many days (swept on VS startup and on
         /// every settings save). <c>0</c> = keep forever. Default 30 — same window the CLI uses, and
-        /// deliberately shorter than <see cref="HistoryRetentionDays"/>: snapshots cost disk space,
-        /// chat history barely any, so a checkpoint may expire before the chat it belongs to.</summary>
+        /// possibly shorter than the chats live: snapshots cost disk space, chats barely any, so a checkpoint may expire before the chat it belongs to.</summary>
         public int CheckpointRetentionDays { get; set; } = 30;
 
         /// <summary>Largest file (MB) a checkpoint snapshot includes. Big binaries are what makes a

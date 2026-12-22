@@ -90,7 +90,7 @@ namespace CodeAstrogator.Core
         /// <summary>Validates one call and returns the text for the model (isError = the card shows a failure).</summary>
         public static (string text, bool isError) Handle(string name, JObject? arguments,
             Func<string, bool>? fileExists = null, Func<string, bool>? directoryExists = null,
-            Func<string, long>? fileLength = null)
+            Func<string, long>? fileLength = null, string? workspace = null)
         {
             fileExists ??= File.Exists;
             directoryExists ??= Directory.Exists;
@@ -101,6 +101,10 @@ namespace CodeAstrogator.Core
                 return ("Missing \"path\".", true);
             if (!IsAbsolute(path))
                 return ("Use an absolute path (got \"" + path + "\").", true);
+            // these tools run without asking, so the path must not make Windows sign in to some host
+            if (NetworkPaths.IsUncOrDevice(path) && !NetworkPaths.IsOnShareOf(path, workspace))
+                return ("Network paths can only be shown from the share the workspace is on. Copy the file into the "
+                    + "workspace, or tell the user the path: " + path, true);
 
             try
             {

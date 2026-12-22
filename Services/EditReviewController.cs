@@ -19,7 +19,7 @@ namespace CodeAstrogator.Services
     /// (red/green diff + per-hunk Accept/Reject), and reports back to the bridge once every hunk is
     /// decided so it can reconstruct <c>updatedInput</c> from the accepted hunks. UI-thread only.
     /// </summary>
-    internal sealed class EditReviewController : IDisposable
+    internal sealed class EditReviewController : ITurnReviewEditor, IDisposable
     {
         private readonly CodeAstrogatorPackage _package;
         private readonly Action<string> _onReviewCompleted; // requestId → bridge.FinalizeEditReview
@@ -131,7 +131,7 @@ namespace CodeAstrogator.Services
         /// review's duration so stray typing / Ctrl+S can't disturb the anchors. When every hunk is decided,
         /// <paramref name="onDecided"/> fires (bridge → CommitPath). Throws if the view can't be obtained.
         /// UI thread.</summary>
-        public void OpenForPath(string path, EditReviewSession review, Action onDecided, Action onStateChanged)
+        public void OpenForPath(string path, EditReviewSession review, string reviewedText, Action onDecided, Action onStateChanged)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             if (string.IsNullOrEmpty(path))
@@ -151,22 +151,56 @@ namespace CodeAstrogator.Services
                 ?.GetService<IVsEditorAdaptersFactoryService>()?.GetWpfTextView(vsTextView);
             if (view == null)
                 throw new InvalidOperationException("Could not open an editor view for " + path);
+            if (!ShowsReviewedText(view, frame, reviewedText, out var reason))
+                throw new InvalidOperationException(reason);
 
             AttachReview(path, view, frame, review, onDecided, onStateChanged);
+        }
+
+        /// <summary>The review's line anchors only fit the text it was built from, and finishing it writes that text
+        /// back — so the buffer has to hold exactly that. A clean buffer that has not picked up Claude's write yet is
+        /// reloaded (once the review locks it, VS could not do that any more); one with unsaved changes is left alone.</summary>
+        private static bool ShowsReviewedText(IWpfTextView view, IVsWindowFrame? frame, string reviewedText, out string reason)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            reason = "";
+            if (view.TextBuffer.CurrentSnapshot.GetText() == reviewedText)
+                return true;
+            var doc = GetDocData(frame);
+            if (doc != null && doc.IsDocDataDirty(out var dirty) == VSConstants.S_OK && dirty != 0)
+            {
+                reason = "The file has unsaved changes in the editor. Save or undo them, then open the review again.";
+                return false;
+            }
+            if (doc != null
+                && ErrorHandler.Succeeded(doc.ReloadDocData((uint)_VSRELOADDOCDATA.RDD_IgnoreNextFileChange))
+                && view.TextBuffer.CurrentSnapshot.GetText() == reviewedText)
+                return true;
+            reason = "The editor shows a different version of the file than the one Claude wrote. Close its tab and open the review again.";
+            return false;
+        }
+
+        private static IVsPersistDocData? GetDocData(IVsWindowFrame? frame)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            return frame != null
+                && frame.GetProperty((int)__VSFPROPID.VSFPROPID_DocData, out var docData) == VSConstants.S_OK
+                    ? docData as IVsPersistDocData
+                    : null;
         }
 
         /// <summary>If <paramref name="path"/> is ALREADY open in an editor, attach the inline review to it
         /// right away so the green/red diff shows without the user having to click the chip first. No-op when
         /// the file isn't open (it gets opened + attached on demand via <see cref="OpenForPath"/>) or already
         /// under review. Marshals to the UI thread; safe to call from a session-event background thread.</summary>
-        public void AttachIfOpen(string path, EditReviewSession review, Action onDecided, Action onStateChanged)
+        public void AttachIfOpen(string path, EditReviewSession review, string reviewedText, Action onDecided, Action onStateChanged)
         {
 #pragma warning disable VSTHRD010
-            RunOnUi(() => AttachIfOpenCore(path, review, onDecided, onStateChanged));
+            RunOnUi(() => AttachIfOpenCore(path, review, reviewedText, onDecided, onStateChanged));
 #pragma warning restore VSTHRD010
         }
 
-        private void AttachIfOpenCore(string path, EditReviewSession review, Action onDecided, Action onStateChanged)
+        private void AttachIfOpenCore(string path, EditReviewSession review, string reviewedText, Action onDecided, Action onStateChanged)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             if (string.IsNullOrEmpty(path) || _turnViews.ContainsKey(path))
@@ -179,6 +213,8 @@ namespace CodeAstrogator.Services
                 ?.GetService<IVsEditorAdaptersFactoryService>()?.GetWpfTextView(vsTextView);
             if (view == null)
                 return; // open but not a text view (e.g. a designer) → skip auto-attach
+            if (!ShowsReviewedText(view, frame, reviewedText, out _))
+                return; // e.g. unsaved changes of the user's → the chip click says why
             AttachReview(path, view, frame, review, onDecided, onStateChanged);
         }
 
@@ -249,24 +285,20 @@ namespace CodeAstrogator.Services
             rec.CaptionSet = false;
         }
 
-        /// <summary>Finalizes a post-turn review: removes the read-only lock and the adornments, then either
-        /// deletes the file (a new file whose creation was fully rejected) or, when something was reverted,
-        /// writes <paramref name="finalContent"/> (accepted kept, rejected reverted) to the buffer and saves
-        /// it. Accept-all writes nothing (the buffer already holds the final content). No-op if the path
-        /// isn't open. Safe to call off the UI thread (marshals).</summary>
-        public void CommitPath(string path, string finalContent, bool deleteFile)
-        {
-            // RunOnUi marshals to the UI thread; the analyzer can't see that CommitPathCore runs there.
-#pragma warning disable VSTHRD010
-            RunOnUi(() => CommitPathCore(path, finalContent, deleteFile));
-#pragma warning restore VSTHRD010
-        }
-
-        private void CommitPathCore(string path, string finalContent, bool deleteFile)
+        /// <summary>Finalizes a post-turn review: removes the read-only lock and the adornments, then writes the
+        /// result through the buffer and saves it. <paramref name="finalText"/> is the reconstruction (accepted kept,
+        /// rejected reverted; unchanged = nothing to write, no EOL churn); null = everything rejected → the exact
+        /// original comes back, a file Claude created is deleted. False + <paramref name="error"/> when the result is
+        /// not on disk (save refused, file locked) — the caller keeps the file in its list. UI thread.</summary>
+        public bool CommitPath(string path, string? finalText, TurnFileContent baseline, out string? error)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
+            error = null;
             if (!_turnViews.TryGetValue(path, out var rec))
-                return;
+            {
+                error = "its review is not open any more.";
+                return false;
+            }
             _turnViews.Remove(path);
             try
             {
@@ -274,20 +306,35 @@ namespace CodeAstrogator.Services
                 if (EditReviewViewAdorner.TryGet(rec.View, out var adorner))
                     adorner?.ClearReview();
                 RemoveReadOnly(rec);
-                if (deleteFile)
+                if (finalText == null && !baseline.Exists)
                 {
                     rec.Frame?.CloseFrame((uint)__FRAMECLOSE.FRAMECLOSE_NoSave);
-                    try { if (System.IO.File.Exists(path)) System.IO.File.Delete(path); } catch { }
+                    System.IO.File.Delete(path);
+                    return true;
                 }
-                else if (finalContent != rec.View.TextBuffer.CurrentSnapshot.GetText())
+                var text = finalText ?? baseline.Text;
+                if (text != rec.View.TextBuffer.CurrentSnapshot.GetText())
                 {
-                    // something was reverted → write the reconstruction back; accept-all falls through (the
-                    // buffer already equals the final content, so no write / no EOL churn).
-                    ReplaceBufferText(rec.View.TextBuffer, finalContent);
-                    SaveDocument(rec);
+                    ReplaceBufferText(rec.View.TextBuffer, text);
+                    if (!SaveDocument(rec))
+                    {
+                        error = "it could not be saved. The reverted text is still in the editor, unsaved.";
+                        return false;
+                    }
                 }
+                // The editor saves in the encoding it opened the file with, i.e. the one Claude's write left behind.
+                if (finalText == null && !TurnFileContent.Read(path).SameBytes(baseline))
+                {
+                    System.IO.File.WriteAllBytes(path, baseline.Bytes);
+                    GetDocData(rec.Frame)?.ReloadDocData((uint)_VSRELOADDOCDATA.RDD_IgnoreNextFileChange);
+                }
+                return true;
             }
-            catch { /* leave the file as-is on any editor failure; the chip is already cleared host-side */ }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
         }
 
         /// <summary>Cancels an open post-turn review without deciding it (window closed / "Keep all" /
@@ -388,17 +435,14 @@ namespace CodeAstrogator.Services
             rec.ReadOnly.Clear();
         }
 
-        /// <summary>Saves the (already-edited) document via its window frame's doc data.</summary>
-        private static void SaveDocument(TurnFileReview rec)
+        /// <summary>Saves the (already-edited) document via its window frame's doc data; false when it is not on disk.</summary>
+        private static bool SaveDocument(TurnFileReview rec)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-            try
-            {
-                if (rec.Frame != null
-                    && rec.Frame.GetProperty((int)__VSFPROPID.VSFPROPID_DocData, out var docData) == VSConstants.S_OK)
-                    (docData as IVsPersistDocData)?.SaveDocData(VSSAVEFLAGS.VSSAVE_SilentSave, out _, out _);
-            }
-            catch { /* best effort — the buffer still shows the result */ }
+            var doc = GetDocData(rec.Frame);
+            return doc != null
+                && ErrorHandler.Succeeded(doc.SaveDocData(VSSAVEFLAGS.VSSAVE_SilentSave, out _, out var cancelled))
+                && cancelled == 0;
         }
 
         private void RunOnUi(Action action)

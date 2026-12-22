@@ -29,6 +29,18 @@ namespace CodeAstrogator.Tests
         }
 
         [Fact]
+        public void RemoteEnd_ImportsOnlyTheRemoteSession()
+        {
+            var files = new[] { @"C:\p\remote-1.jsonl", @"C:\p\tab-2.jsonl", @"C:\p\terminal.jsonl" };
+            Assert.Equal(new[] { files[0] },
+                ClaudeBackgroundSessions.SelectRemoteSessionFiles(files, "REMOTE-1", new[] { "tab-2" }));
+            Assert.Empty(ClaudeBackgroundSessions.SelectRemoteSessionFiles(files, "unchanged", new string[0]));
+            // the old console way does not know the id: everything but the other tabs' chats
+            Assert.Equal(new[] { files[0], files[2] },
+                ClaudeBackgroundSessions.SelectRemoteSessionFiles(files, null, new[] { "TAB-2" }));
+        }
+
+        [Fact]
         public void RemoteStart_LiftsTheWorktreeGuard_ForThisSessionOnly()
         {
             // CLI 2.1.33x blocks Edit/Write of background sessions in the main checkout (worktree.bgIsolation) — the
