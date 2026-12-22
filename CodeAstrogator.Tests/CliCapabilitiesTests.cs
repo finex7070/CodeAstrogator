@@ -1,4 +1,6 @@
 using System;
+using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using CodeAstrogator.Core;
@@ -146,6 +148,128 @@ Options:
             accept.Settings.ReviewEditsAtTurnEnd = false;
             accept.AskPermissionModeArg = "manual";
             Assert.Equal("acceptEdits", accept.MapPermissionMode());
+        }
+
+        // ── probe: retry, sharing, fallback ──────────────────────────────────────
+
+        private static string NewExe() => @"C:\fake\" + Guid.NewGuid().ToString("n") + ".exe"; // never started
+
+        [Fact]
+        public async Task Probe_FailureIsRetriedOnce_AndNotCached()
+        {
+            var exe = NewExe();
+            var runs = 0;
+            Task<string?> HelpAsync(string _) => Task.FromResult(++runs <= 2 ? null : Help2_1_263);
+
+            var failed = await ClaudeCliCapabilities.GetAsync(exe, HelpAsync, CancellationToken.None);
+            Assert.Equal(2, runs); // the attempt + one retry
+            Assert.False(failed.Known);
+            Assert.False(failed.ProbeSucceeded);
+            Assert.False(failed.IsFallback);
+
+            var next = await ClaudeCliCapabilities.GetAsync(exe, HelpAsync, CancellationToken.None); // probes again
+            Assert.True(next.Known);
+            Assert.Equal("manual", next.AskPermissionModeArg);
+            Assert.Equal(3, runs);
+
+            await ClaudeCliCapabilities.GetAsync(exe, HelpAsync, CancellationToken.None);
+            Assert.Equal(3, runs); // a good result is cached
+        }
+
+        [Fact]
+        public async Task Probe_RetrySucceeds_WithinTheSameCall()
+        {
+            var runs = 0;
+            var caps = await ClaudeCliCapabilities.GetAsync(NewExe(),
+                _ => ++runs == 1 ? throw new InvalidOperationException("busy") : Task.FromResult<string?>(Help2_1_263),
+                CancellationToken.None);
+            Assert.True(caps.Known);
+            Assert.False(caps.IsFallback);
+        }
+
+        [Fact]
+        public async Task Probe_ConcurrentCallers_ShareOneRun()
+        {
+            var exe = NewExe();
+            var runs = 0;
+            var gate = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+#pragma warning disable VSTHRD003 // the gate is this test's own
+            Task<string?> HelpAsync(string _)
+            {
+                Interlocked.Increment(ref runs);
+                return gate.Task;
+            }
+#pragma warning restore VSTHRD003
+            using var cts = new CancellationTokenSource();
+            var impatient = ClaudeCliCapabilities.GetAsync(exe, HelpAsync, cts.Token);
+            var others = Enumerable.Range(0, 8)
+                .Select(_ => ClaudeCliCapabilities.GetAsync(exe, HelpAsync, CancellationToken.None)).ToArray();
+
+            cts.Cancel(); // ends this caller's wait only — it must not spoil the shared probe
+            Assert.False((await impatient).Known);
+
+            gate.SetResult(Help2_1_263);
+            Assert.All(await Task.WhenAll(others), c => Assert.True(c.Known));
+            Assert.Equal(1, runs);
+        }
+
+        [Fact]
+        public async Task Probe_FailsAfterAGoodOne_FallsBackToIt()
+        {
+            var exe = NewExe();
+            await ClaudeCliCapabilities.GetAsync(exe, _ => Task.FromResult<string?>(Help2_1_263), CancellationToken.None);
+            ClaudeCliCapabilities.Invalidate(); // settings saved
+
+            var caps = await ClaudeCliCapabilities.GetAsync(exe, _ => Task.FromResult<string?>(null), CancellationToken.None);
+            Assert.True(caps.Known);
+            Assert.True(caps.IsFallback);
+            Assert.Equal("manual", caps.AskPermissionModeArg);
+        }
+
+        [Fact]
+        public async Task Probe_LegacyCli_IsAnAnswer_NotAFailure()
+        {
+            var runs = 0;
+            var caps = await ClaudeCliCapabilities.GetAsync(NewExe(),
+                _ => { runs++; return Task.FromResult<string?>(HelpLegacy); }, CancellationToken.None);
+
+            Assert.Equal(1, runs); // conclusive → no retry
+            Assert.True(caps.Known);
+            Assert.True(caps.ProbeSucceeded);
+            Assert.Null(caps.AskPermissionModeArg);
+        }
+
+        [Fact]
+        public void ParseHelp_ListCutOff_IsUnknown_NotLegacy()
+        {
+            // output that ends inside the list: "manual" may have been next
+            var caps = ClaudeCliCapabilities.ParseHelp(
+                Help2_1_263.Substring(0, Help2_1_263.IndexOf("\"manual\"", StringComparison.Ordinal)));
+            Assert.True(caps.ProbeSucceeded);
+            Assert.False(caps.Known);
+        }
+
+        [Fact]
+        public async Task Probe_RealProcess_ReadsTheOutput_AndReportsAFailingOne()
+        {
+            var dir = Path.Combine(Path.GetTempPath(), "caps-" + Guid.NewGuid().ToString("n"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var good = Path.Combine(dir, "good.cmd");
+                File.WriteAllText(good, "@echo off\r\necho   --permission-mode ^<mode^>  Mode (choices: \"manual\", \"plan\")\r\n");
+                Assert.Equal("manual", (await ClaudeCliCapabilities.GetAsync(good)).AskPermissionModeArg);
+
+                var bad = Path.Combine(dir, "bad.cmd");
+                File.WriteAllText(bad, "@echo off\r\necho   --permission-mode ^<mode^>  Mode (choices: \"plan\")\r\nexit 3\r\n");
+                var caps = await ClaudeCliCapabilities.GetAsync(bad);
+                Assert.False(caps.Known);
+                Assert.False(caps.ProbeSucceeded);
+            }
+            finally
+            {
+                Directory.Delete(dir, recursive: true);
+            }
         }
     }
 }

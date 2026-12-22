@@ -39,6 +39,8 @@ namespace CodeAstrogator.Services
         /// <summary>The CLI's short id of the background session.</summary>
         public string? BackgroundId => _id;
 
+        public bool RunsInConsole => false;
+
         /// <summary>Session-only settings of a remote session (<c>--settings</c>): lift the background-session worktree
         /// guard so it can edit the workspace (see <see cref="StartAsync"/>).</summary>
         internal const string RemoteSessionSettings = "{\"worktree\":{\"bgIsolation\":\"none\"}}";

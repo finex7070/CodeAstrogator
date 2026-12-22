@@ -14,8 +14,8 @@ window.CPFC_CONFIG = {
   // Branch the raw announcement file (notice.json) is fetched from.
   noticeBranch: "master",
 
-  // "Working" indicator one-liners — a random one shows next to the rocket while a turn runs,
-  // and swaps as new content streams in. Add/edit freely (plain text).
+  // What the astronaut says in his speech bubble (stage.js), picked at random. Add/edit freely (plain text).
+  // While a turn runs; swaps as new content streams in:
   workingPhrases: [
     "Plotting a course through the codebase…",
     "Engaging the hyperdrive…",
@@ -46,4 +46,32 @@ window.CPFC_CONFIG = {
     "Compiling stardust into shippable code…",
     "Tractor-beaming the missing dependency aboard…",
   ],
+  // Nothing runs, waiting for the next prompt:
+  idlePhrases: [
+    "Where to next, captain?",
+    "All systems ready.",
+    "Rocket's fueled. Just say the word.",
+    "Awaiting your orders, captain.",
+    "Which star system shall we debug today?",
+    "Nice view up here. What's the plan?",
+    "I polished the thrusters while you were thinking.",
+    "Ready when you are, captain.",
+    "Got a new course for me?",
+    "The compiler aliens are quiet today…",
+    "My wrenches are getting cold.",
+    "Another mission?",
+  ],
+  // An approval or a question is open:
+  askingPhrases: [
+    "Captain, I need a decision from you.",
+    "Which way, captain?",
+    "Your call, captain.",
+    "Hmm, I'd rather ask first…",
+    "Requesting instructions, captain.",
+    "I can't decide this one alone.",
+  ],
+  // A turn is done / was stopped / failed:
+  landedPhrases: ["Touchdown! Mission complete.", "We have landed, captain.", "Back on solid ground.", "Mission accomplished!", "Smooth landing, if I may say so."],
+  stoppedPhrases: ["Mission aborted. Standing by.", "Engines stopped, captain.", "Okay, okay, I'm landing."],
+  errorPhrases: ["We hit some turbulence, captain.", "That didn't go as planned…", "Houston, we have a problem."],
 };

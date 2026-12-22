@@ -26,7 +26,7 @@ freigegeben, Prozess + stdin bleiben offen, der nächste Prompt geht in denselbe
 ```powershell
 & "C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe" CodeAstrogator.slnx /t:Restore,Build /p:Configuration=Release /m /v:m
 & "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\TestWindow\vstest.console.exe" CodeAstrogator.Tests\bin\Debug\net472\CodeAstrogator.Tests.dll
-node --check WebUI\app.js   # nach jeder JS-Änderung (analog für WebUI\qr.js)
+node --check WebUI\app.js   # nach jeder JS-Änderung (analog für WebUI\stage.js und WebUI\qr.js)
 ```
 Install: VS schließen → `bin\Release\net472\CodeAstrogator.vsix` doppelklicken.
 UI isoliert testen: `WebUI\index.html` im Browser (Mock-Adapter simuliert komplette Turns).
@@ -60,8 +60,9 @@ PR anlegen; nur auf ausdrücklichen Wunsch.
 
 ## Architektur in einem Satz je Schicht
 `WebUI/` (single-page, dependency-frei, §3-Nachrichten-Kontrakt) ↔ `Bridge/WebViewBridge.cs`
-(Kontrakt host-seitig, UI-Thread-Marshaling, alles was die Chat-Tabs teilen) + **`Bridge/ChatSession.cs`**
-(ein Chat-Tab, bis zu 3; Nachrichten tragen `tab` — s. NOTES „Chat tabs") → `Core/` (UI-frei + getestet: NdjsonParser,
+(Kontrakt host-seitig, UI-Thread-Marshaling, alles was die Chats teilen; **`Bridge/ChatPlaces.cs`** = Leiste/Verlauf/Archiv) + **`Bridge/ChatSession.cs`**
+(ein Chat der Header-Leiste, bis zu 10; Nachrichten tragen `tab` — s. NOTES „Chat tabs"; ausgelagert und ohne VS testbar:
+**`Bridge/RemoteControl.cs`** und **`Core/EditReview/TurnReviews.cs`**) → `Core/` (UI-frei + getestet: NdjsonParser,
 ClaudeSessionService, ClaudeCliProcessHost, **ModelCatalog + ClaudeModelCatalog** (Modell-Liste),
 **McpPermissionBridge** (`IPermissionBridge`, in-process MCP-Server; bietet dem Modell außerdem
 `show_path`/`show_image` an — **DisplayTools**, s. NOTES „Claude shows a path or an image"), UsageClient, FileLister,
@@ -159,6 +160,11 @@ RemoteControlHost, CliSessionReader) — daneben `Services/`
   „Plugins, skills & MCP panel“). Ausgaben undokumentiert/Text → beim CLI-Update gegentesten. Testen **nur** mit
   `CLAUDE_CONFIG_DIR` auf einem Temp-Ordner, nie gegen Jans echte Konfiguration. `claude -p /cost` ist **nicht**
   kostenlos (geht ans Modell).
+- **Verlauf, Archiv, Löschfrist (2.0.0, CLI 2.1.355):** Wann Chats gelöscht werden, entscheidet **`cleanupPeriodDays` der CLI** (wir ändern
+  es nur in `~/.claude/settings.json`); was die CLI nicht mehr hat, löschen wir auch — **nur mit Beleg** (`Core/ChatLifetime`, nie bei
+  fehlendem Ordner). Archiv-Markierung = `projects/<projekt>/<id>/archived.json` der CLI (undokumentiert, SDK 0.3.355 →
+  beim CLI-Update gegentesten). Tests nur in Temp-Ordnern oder mit Kopien, nie gegen echte Verläufe
+  (s. NOTES „Chat strip, history and archive“).
 - **Login/Logout (2026-11-23, CLI 2.1.319):** nur über `claude auth status --json | login | logout`
   (`Core/ClaudeAuth`, `Bridge/AuthController`). `claude auth login` übergibt die URL mit localhost-Callback an
   **`BROWSER`** (wir setzen ein Capture-Skript → Button „Open sign-in page“), druckt eine zweite URL (Code-Seite →

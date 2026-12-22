@@ -54,7 +54,7 @@ not possible today, and switching windows hides which session is waiting.
 | Settings, theme, fonts, model catalog, slash-command list | shared |
 | Chat history store (per workspace) | shared — **one** store for all tabs, several open chats |
 | Checkpoint service, edit-review controller, toast notifier | shared (`ChatHost`), with per-tab ownership — see below |
-| Remote Control | per session, **at most one at a time** |
+| Remote Control | per session, any number at a time (since 2026-12-22; first built as at most one) |
 
 ## Architecture
 
@@ -160,8 +160,8 @@ it, `ReloadFrom()` resets it. With tabs:
   click selects that tab — `WindowsToastNotifier(Action onActivated)` becomes `Action<string tag>`.
 - **Composer input from outside** (editor context menu "Add file/selection to prompt", drag & drop onto the
   panel, file dialog, clipboard paste) goes to the active tab.
-- **Remote Control:** one at a time; the tab running it is locked as today, the other tabs stay usable.
-  `TryAdoptRemoteSession` checks **every open tab's** session id (today only `_history.Current`); a still
+- **Remote Control:** one at a time (lifted 2026-12-22, see NOTES); the tab running it is locked as today, the other tabs stay usable.
+  `RemoteControl.TryAdopt` checks **every open tab's** session id (today only `_history.Current`); a still
   running background session goes to exactly the tab that shows it (restored tabs included); an ended one
   is imported into the history as today.
 - **Workspace switch** (solution opened/closed): applies to all tabs; it waits until no tab has a running

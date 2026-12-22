@@ -257,20 +257,30 @@ namespace CodeAstrogator.Core.EditReview
         /// first middle Unchanged) so each hunk is one contiguous block.</summary>
         private static IReadOnlyList<LineSegment> Coalesce(List<LineSegment> segments)
         {
-            var result = new List<LineSegment>(segments.Count);
-            foreach (var seg in segments)
+            var result = new List<LineSegment>();
+            for (int i = 0; i < segments.Count;)
             {
-                if (result.Count > 0 && result[result.Count - 1].Kind == seg.Kind)
+                int end = i + 1;
+                while (end < segments.Count && segments[end].Kind == segments[i].Kind)
+                    end++;
+                if (end == i + 1)
                 {
-                    var prev = result[result.Count - 1];
-                    var mergedOld = new List<string>(prev.OldLines); mergedOld.AddRange(seg.OldLines);
-                    var mergedNew = new List<string>(prev.NewLines); mergedNew.AddRange(seg.NewLines);
-                    result[result.Count - 1] = new LineSegment(seg.Kind, mergedOld, mergedNew);
+                    result.Add(segments[i]);
                 }
                 else
                 {
-                    result.Add(seg);
+                    // Collect the whole run at once: the anchor split yields one segment per line, and growing
+                    // the merged lists segment by segment was quadratic (20 s for a 40 000-line file).
+                    var mergedOld = new List<string>();
+                    var mergedNew = new List<string>();
+                    for (int k = i; k < end; k++)
+                    {
+                        mergedOld.AddRange(segments[k].OldLines);
+                        mergedNew.AddRange(segments[k].NewLines);
+                    }
+                    result.Add(new LineSegment(segments[i].Kind, mergedOld, mergedNew));
                 }
+                i = end;
             }
             return result;
         }

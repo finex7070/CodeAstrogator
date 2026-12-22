@@ -17,15 +17,21 @@ namespace CodeAstrogator.ToolWindows
     /// </summary>
     public sealed class ClaudeChatWindowControl : Grid, IDisposable
     {
-        private const string VirtualHost = "codeastrogator.local";
+        private const string VirtualHost = "codeastrogator.local"; // → WebViewBridge.PageOrigin
 
-        private readonly WebView2 _webView;
+        /// <summary>More crashes than this within <see cref="CrashWindow"/> → stop restarting, show the retry button.</summary>
+        private const int MaxCrashes = 3;
+        private static readonly TimeSpan CrashWindow = TimeSpan.FromMinutes(1);
+
+        private WebView2 _webView;
         private WebViewBridge? _bridge;
         private bool _initialized;
+        private bool _disposed;
+        private readonly System.Collections.Generic.Queue<DateTime> _crashes = new System.Collections.Generic.Queue<DateTime>();
 
         // Completes once the bridge exists (WebView2 initialized) so editor commands that open the
         // window can await it before adding files/selections to the prompt.
-        private readonly TaskCompletionSource<WebViewBridge> _bridgeReady
+        private TaskCompletionSource<WebViewBridge> _bridgeReady
             = new TaskCompletionSource<WebViewBridge>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         /// <summary>Resolves with the bridge once WebView2 has initialized (faults if init failed).</summary>
@@ -33,17 +39,18 @@ namespace CodeAstrogator.ToolWindows
 
         public ClaudeChatWindowControl()
         {
-            _webView = new WebView2
-            {
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                VerticalAlignment = VerticalAlignment.Stretch,
-                // matches --bg dark default; avoids a white flash before the page paints
-                DefaultBackgroundColor = System.Drawing.Color.FromArgb(0x0f, 0x0f, 0x10),
-            };
+            _webView = CreateWebView();
             Children.Add(_webView);
         }
 
-        /// <summary>Called by the tool window pane once the package is available.</summary>
+        private static WebView2 CreateWebView() => new WebView2
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            // matches --bg dark default; avoids a white flash before the page paints
+            DefaultBackgroundColor = System.Drawing.Color.FromArgb(0x0f, 0x0f, 0x10),
+        };
+
         /// <summary>Puts the keyboard focus into the chat's prompt field (toolbar button / hotkey): first
         /// into the WebView2 itself, then the page focuses the composer. UI thread.</summary>
         internal void FocusComposer()
@@ -53,12 +60,17 @@ namespace CodeAstrogator.ToolWindows
             _bridge?.FocusComposer();
         }
 
+        /// <summary>Called by the tool window pane once the package is available.</summary>
         public void Initialize(CodeAstrogatorPackage package)
         {
             if (_initialized)
                 return;
             _initialized = true;
+            StartWebView(package);
+        }
 
+        private void StartWebView(CodeAstrogatorPackage package)
+        {
             package.JoinableTaskFactory.RunAsync(async () =>
             {
                 try
@@ -69,13 +81,78 @@ namespace CodeAstrogator.ToolWindows
                 {
                     _bridgeReady.TrySetException(ex); // unblock awaiting editor commands
                     await package.JoinableTaskFactory.SwitchToMainThreadAsync();
-                    Children.Clear();
-                    Children.Add(new TextBlock
-                    {
-                        Text = "Failed to initialize WebView2:\n" + ex.Message,
-                        Margin = new Thickness(12),
-                        TextWrapping = TextWrapping.Wrap,
-                    });
+                    if (!_disposed)
+                        ShowFailure(package, "Failed to initialize WebView2:\n" + ex.Message);
+                }
+            }).Task.Forget();
+        }
+
+        /// <summary>Replaces the panel by the reason and a retry button (else only a VS restart would bring it back).</summary>
+        private void ShowFailure(CodeAstrogatorPackage package, string message)
+        {
+            var retry = new Button
+            {
+                Content = "Try again",
+                Margin = new Thickness(0, 12, 0, 0),
+                Padding = new Thickness(12, 4, 12, 4),
+                HorizontalAlignment = HorizontalAlignment.Left,
+            };
+            retry.Click += (_, __) => RecreateWebView(package);
+            var panel = new StackPanel { Margin = new Thickness(12) };
+            var text = new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap };
+            text.SetResourceReference(TextBlock.ForegroundProperty, VsBrushes.ToolWindowTextKey);
+            panel.Children.Add(text);
+            panel.Children.Add(retry);
+            Children.Clear();
+            Children.Add(panel);
+        }
+
+        /// <summary>A fresh WebView2 in place of a dead one. The bridge — chat tabs, running turns — stays.</summary>
+        private void RecreateWebView(CodeAstrogatorPackage package)
+        {
+            if (_disposed)
+                return;
+            if (_bridgeReady.Task.IsFaulted)
+                _bridgeReady = new TaskCompletionSource<WebViewBridge>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Children.Clear();
+            try { _webView.Dispose(); } catch { /* its process is gone */ }
+            _webView = CreateWebView();
+            Children.Add(_webView);
+            StartWebView(package);
+        }
+
+        /// <summary>A WebView2 process ended. Without this the panel stays blank until VS restarts, while a turn may be
+        /// waiting for an answer in it. GPU/utility processes are restarted by WebView2 itself.</summary>
+        private void OnProcessFailed(CodeAstrogatorPackage package, CoreWebView2 core, CoreWebView2ProcessFailedKind kind)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            if (kind != CoreWebView2ProcessFailedKind.BrowserProcessExited
+                && kind != CoreWebView2ProcessFailedKind.RenderProcessExited)
+                return;
+            _bridge?.OnPageLost();
+            var now = DateTime.UtcNow;
+            _crashes.Enqueue(now);
+            while (now - _crashes.Peek() > CrashWindow)
+                _crashes.Dequeue();
+            var giveUp = _crashes.Count > MaxCrashes;
+
+            package.JoinableTaskFactory.RunAsync(async () =>
+            {
+                await package.JoinableTaskFactory.SwitchToMainThreadAsync(alwaysYield: true); // not inside the event handler
+                if (_disposed || (kind != CoreWebView2ProcessFailedKind.BrowserProcessExited && core != _webView.CoreWebView2))
+                    return;
+                if (giveUp)
+                {
+                    _crashes.Clear();
+                    ShowFailure(package, "The chat view crashed several times in a row. Running turns are not affected.");
+                }
+                else if (kind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
+                {
+                    RecreateWebView(package);
+                }
+                else
+                {
+                    core.Reload();
                 }
             }).Task.Forget();
         }
@@ -93,8 +170,16 @@ namespace CodeAstrogator.ToolWindows
 
             var environment = await CoreWebView2Environment.CreateAsync(null, userDataFolder);
             await _webView.EnsureCoreWebView2Async(environment);
+            if (_disposed)
+                return;
 
             var core = _webView.CoreWebView2;
+            core.ProcessFailed += (_, e) =>
+            {
+#pragma warning disable VSTHRD010 // CoreWebView2 events are raised on the UI thread
+                OnProcessFailed(package, core, e.ProcessFailedKind);
+#pragma warning restore VSTHRD010
+            };
             core.Settings.AreDefaultContextMenusEnabled = false;
             core.Settings.IsStatusBarEnabled = false;
             core.Settings.AreDevToolsEnabled = true; // handy while the extension matures
@@ -110,7 +195,10 @@ namespace CodeAstrogator.ToolWindows
             // window (multi-file drops) are caught here too — see OnNewWindowRequested.
             core.NewWindowRequested += OnNewWindowRequested;
 
-            _bridge = new WebViewBridge(core, package);
+            if (_bridge == null)
+                _bridge = new WebViewBridge(core, package);
+            else
+                _bridge.AttachWebView(core); // restarted after a crash
             _bridgeReady.TrySetResult(_bridge);
 
             // Drag & drop of files/folders → attachment chips (the CLI reads them by path).
@@ -142,7 +230,12 @@ namespace CodeAstrogator.ToolWindows
             {
                 e.Cancel = true; // do not navigate the app to the dropped file
                 AttachDroppedFileUri(e.Uri);
+                return;
             }
+            // Anything else that is not our page (a web link dropped onto the panel) must not replace it: the chat
+            // would be gone, and the site would sit where the bridge listens.
+            if (!WebViewBridge.IsOwnPage(e.Uri))
+                e.Cancel = true;
         }
 
         /// <summary>Opens real web links (target="_blank") in the system browser; turns file://
@@ -159,8 +252,11 @@ namespace CodeAstrogator.ToolWindows
                 AttachDroppedFileUri(uri);
                 return;
             }
+            if (WebViewBridge.IsOwnPage(uri))
+                return; // a relative link — there is no such page
             // Only follow real web links — never let the page launch arbitrary local schemes.
-            if (!uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            if (!uri.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase)
+                && !uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
                 && !uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
                 return;
             try
@@ -215,9 +311,10 @@ namespace CodeAstrogator.ToolWindows
         public void Dispose()
         {
             ThreadHelper.ThrowIfNotOnUIThread(); // disposed by the tool window on the UI thread
+            _disposed = true;
             _bridge?.Dispose();
             _bridge = null;
-            _webView.Dispose();
+            try { _webView.Dispose(); } catch { /* its process is gone */ }
         }
     }
 }

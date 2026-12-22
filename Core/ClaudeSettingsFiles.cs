@@ -25,6 +25,14 @@ namespace CodeAstrogator.Core
         public static string UserClaudeDir(string? userProfile = null) =>
             Path.Combine(userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
 
+        /// <summary>The folder the CLI itself uses: <c>CLAUDE_CONFIG_DIR</c> when set (its processes inherit it from VS), else
+        /// <c>~/.claude</c>.</summary>
+        public static string ConfigDir()
+        {
+            var moved = Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR");
+            return string.IsNullOrWhiteSpace(moved) ? UserClaudeDir() : moved.Trim();
+        }
+
         /// <summary>The settings file of <paramref name="scope"/>; null for project/local without a workspace.</summary>
         public static string? PathOf(string scope, string? workspace, string? userClaudeDir = null)
         {

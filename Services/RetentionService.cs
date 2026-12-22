@@ -1,30 +1,37 @@
 using System;
 using System.IO;
-using System.Linq;
-using Newtonsoft.Json.Linq;
 
 namespace CodeAstrogator.Services
 {
     /// <summary>
     /// Best-effort housekeeping for the extension's on-disk data under
-    /// <c>%LocalAppData%\CodeAstrogator</c>: deletes chat-history sessions and pasted-image files
-    /// older than the user-configured retention windows (see <c>AstrogatorOptions.HistoryRetentionDays</c>
-    /// / <c>PastedRetentionDays</c>; <c>0</c> = keep forever). Runs off the UI thread on VS startup and
-    /// whenever the settings are saved. All I/O is wrapped in try/catch — cleanup never breaks the app.
-    /// The current workspace's in-memory history is kept consistent independently via
-    /// <see cref="SessionHistoryStore.LoadFrom"/>, which applies the same cutoff at load time.
+    /// <c>%LocalAppData%\CodeAstrogator</c>: deletes chats the CLI has deleted (<see cref="ChatHousekeeping"/>, by Claude
+    /// Code's own <c>cleanupPeriodDays</c>), pasted images and checkpoints older than their retention window (<c>0</c> = keep
+    /// forever). Runs off the UI thread on VS startup and whenever the settings are saved. All I/O is wrapped in
+    /// try/catch — cleanup never breaks the app. The open workspace's in-memory history follows the same rules by itself.
     /// </summary>
     internal static class RetentionService
     {
+        /// <summary>The last sweep found at least one of our chats among the CLI's: its folder is the right one, and what is
+        /// missing there is gone (<see cref="Core.ChatLifetime.CliIsReliable"/>).</summary>
+        internal static volatile bool CliKnowsOurChats;
+
         private static string BaseDir => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CodeAstrogator");
 
         /// <summary>Runs all sweeps. Safe to call from a background thread; each part is independent
         /// and best-effort. A non-positive day count skips that sweep entirely.</summary>
-        public static void Cleanup(int historyRetentionDays, int pastedRetentionDays, int checkpointRetentionDays)
+        public static void Cleanup(int pastedRetentionDays, int checkpointRetentionDays)
         {
             try { PrunePastedFiles(pastedRetentionDays); } catch { /* best-effort */ }
-            try { PruneHistorySessions(historyRetentionDays); } catch { /* best-effort */ }
+            try
+            {
+                var history = Path.Combine(BaseDir, "history");
+                CliKnowsOurChats |= ChatHousekeeping.SweepAll(history, Core.CliTranscripts.Scan(),
+                    Core.ChatCleanupSettings.Read(workspace: null).EffectiveDays, DateTime.UtcNow);
+                PruneHistoryBackups(history);
+            }
+            catch { /* best-effort */ }
             try { PruneCheckpoints(checkpointRetentionDays); } catch { /* best-effort */ }
         }
 
@@ -61,65 +68,19 @@ namespace CodeAstrogator.Services
             }
         }
 
-        /// <summary>Rewrites every workspace history file, dropping sessions whose <c>updatedAt</c> is
-        /// older than the cutoff; a file left with no sessions is deleted. Sessions with an
-        /// unparseable timestamp are kept (never delete on ambiguity).</summary>
-        private static void PruneHistorySessions(int days)
+        /// <summary>The backups of history files from before 2.0.0 go after 30 days.</summary>
+        private static void PruneHistoryBackups(string dir)
         {
-            if (days <= 0)
-                return;
-            var dir = Path.Combine(BaseDir, "history");
             if (!Directory.Exists(dir))
                 return;
-            var cutoff = DateTime.UtcNow.AddDays(-days);
-            foreach (var path in Directory.EnumerateFiles(dir, "*.json"))
+            foreach (var file in Directory.GetFiles(dir, "*.json.bak"))
             {
-                try { PruneOneHistoryFile(path, cutoff); }
-                catch { /* corrupt / locked file — leave it as-is */ }
-            }
-        }
-
-        private static void PruneOneHistoryFile(string path, DateTime cutoffUtc)
-        {
-            var root = JObject.Parse(File.ReadAllText(path));
-            if (!(root["sessions"] is JArray sessions) || sessions.Count == 0)
-                return;
-
-            var kept = new JArray();
-            foreach (var token in sessions)
-            {
-                if (!(token is JObject s))
-                    continue;
-                if (IsExpired(s["updatedAt"], cutoffUtc))
-                    continue;
-                kept.Add(s);
-            }
-
-            if (kept.Count == sessions.Count)
-                return; // nothing removed → don't touch the file
-            if (kept.Count == 0)
-            {
-                File.Delete(path);
-                return;
-            }
-            root["sessions"] = kept;
-            File.WriteAllText(path, root.ToString());
-        }
-
-        /// <summary>True when the timestamp parses and lies strictly before the cutoff. Unparseable /
-        /// missing timestamps return false (keep the session).</summary>
-        internal static bool IsExpired(JToken? updatedAt, DateTime cutoffUtc)
-        {
-            switch (updatedAt?.Type)
-            {
-                case JTokenType.Date:
-                    return updatedAt.Value<DateTime>().ToUniversalTime() < cutoffUtc;
-                case JTokenType.String when DateTime.TryParse(
-                    updatedAt.Value<string>(), null,
-                    System.Globalization.DateTimeStyles.AdjustToUniversal, out var d):
-                    return d < cutoffUtc;
-                default:
-                    return false;
+                try
+                {
+                    if (File.GetLastWriteTimeUtc(file) < DateTime.UtcNow.AddDays(-30))
+                        File.Delete(file);
+                }
+                catch { /* next time */ }
             }
         }
     }

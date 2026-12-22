@@ -689,6 +689,23 @@ namespace CodeAstrogator.Tests
         }
 
         [Fact]
+        public async Task TryStopTask_AsksTheCli_AndLeavesTheProcessAlone()
+        {
+            var host = new LiveProcessHost { OnStart = new[] { InitLine, TasksRunningLine, ResultLine } };
+            var session = new ClaudeSessionService(host);
+            Assert.False(session.TryStopTask("t1")); // nothing runs yet
+
+            await session.RunTurnAsync("start two agents", FakeExecutable(), null);
+            Assert.True(session.TryStopTask("t1"));
+
+            var request = Newtonsoft.Json.Linq.JObject.Parse(host.ControlRequests.Last());
+            Assert.Equal("stop_task", request["request"]!.Value<string>("subtype"));
+            Assert.Equal("t1", request["request"]!.Value<string>("task_id"));
+            Assert.False(host.Cancelled);
+            Assert.False(host.InputClosed);
+        }
+
+        [Fact]
         public async Task StopBackgroundTasks_EndsTheIdleProcess()
         {
             var host = new LiveProcessHost { OnStart = new[] { InitLine, TasksRunningLine, ResultLine } };
@@ -706,6 +723,78 @@ namespace CodeAstrogator.Tests
             Assert.True(host.Cancelled);
             Assert.True(ended.Task.IsCompleted);
             Assert.False(session.IsBusy);
+        }
+
+        [Fact]
+        public async Task UnreadableCapabilities_StillInsistOnAsking()
+        {
+            var host = new LiveProcessHost();
+            var session = new ClaudeSessionService(host);
+            session.Settings.PermissionMode = "ask";
+            var exe = FakeExecutable();
+            ClaudeCliCapabilities.SetForTesting(exe, CliCapabilities.Unknown);
+            var turn = session.RunTurnAsync("hi", exe, null);
+            for (var i = 0; i < 100 && host.Starts == 0; i++)
+                await Task.Delay(20);
+            Assert.Equal("manual", host.LastRequest!.PermissionMode); // omitted = `auto` on a current CLI
+            session.StopTurn();
+            await turn;
+        }
+
+        // ── stopping a turn that has not reached the CLI yet ─────────────────────
+
+        [Fact]
+        public async Task StopWhilePreparing_NeverStartsTheCli()
+        {
+            var host = new LiveProcessHost();
+            var session = new ClaudeSessionService(host);
+            var exits = new List<ClaudeTurnExit>();
+            var released = 0;
+            session.TurnCompleted += (e, error) => { Assert.Null(error); exits.Add(e); };
+            session.TurnReleased += () => released++;
+            var checkpoint = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var turn = session.RunTurnAsync("edit everything", FakeExecutable(), null, null, _ => checkpoint.Task);
+            Assert.True(session.IsBusy); // at once — Stop, tab close and the workspace switch look at it
+            session.StopTurn();
+            await turn; // does not wait for the checkpoint
+            checkpoint.SetResult(true);
+
+            var exit = Assert.Single(exits);
+            Assert.True(exit.WasCancelled);
+            Assert.True(exit.NeverStarted);
+            Assert.Equal(1, released);
+            Assert.Equal(0, host.Starts);
+            Assert.False(session.IsBusy);
+        }
+
+        [Fact]
+        public async Task ShutdownWhilePreparing_NeverStartsTheCli()
+        {
+            var host = new LiveProcessHost();
+            var session = new ClaudeSessionService(host);
+            var checkpoint = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var turn = session.RunTurnAsync("hi", FakeExecutable(), null, null, _ => checkpoint.Task);
+            session.Shutdown();
+            await turn;
+            Assert.Equal(0, host.Starts);
+        }
+
+        [Fact]
+        public async Task PrepareRunsBeforeTheCli_AndTheTurnGoesOn()
+        {
+            var host = new LiveProcessHost();
+            var session = new ClaudeSessionService(host);
+            var startsDuringPrepare = -1;
+            var turn = session.RunTurnAsync("hi", FakeExecutable(), null, null,
+                _ => { startsDuringPrepare = host.Starts; return Task.CompletedTask; });
+            for (var i = 0; i < 100 && host.Starts == 0; i++)
+                await Task.Delay(20);
+            Assert.Equal(0, startsDuringPrepare);
+            Assert.Equal(1, host.Starts);
+            session.StopTurn(); // the normal stop still kills the process
+            await turn;
+            Assert.True(host.Cancelled);
         }
 
         [Theory]

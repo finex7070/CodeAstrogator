@@ -25,6 +25,13 @@ namespace CodeAstrogator.Services
         /// <summary>The CLI session id the remote session works on, once known.</summary>
         string? SessionId { get; }
 
+        /// <summary>The CLI's short id of a background session, once known — prompts can be sent to it then. Null for the
+        /// console variant.</summary>
+        string? BackgroundId { get; }
+
+        /// <summary>The session lives in a console window that shows its link itself.</summary>
+        bool RunsInConsole { get; }
+
         /// <summary><c>busy</c> / <c>idle</c> while known.</summary>
         string? Activity { get; }
 

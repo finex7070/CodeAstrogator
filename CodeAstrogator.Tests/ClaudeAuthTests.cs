@@ -83,9 +83,45 @@ namespace CodeAstrogator.Tests
             Assert.StartsWith("https://claude.com/cai/oauth/authorize?code=true", ClaudeAuth.ParseManualUrl(stdout));
             Assert.EndsWith("state=abc", ClaudeAuth.ParseManualUrl(stdout));
 
+            // CLI 2.1.355: shorter, and on its own line
+            Assert.Equal("https://claude.ai/oauth/authorize?z-w4m_Sf5zKQEloI4LqDYc", ClaudeAuth.ParseManualUrl(
+                "Opening browser to sign in…\r\nIf the browser didn't open, visit:\r\nhttps://claude.ai/oauth/authorize?z-w4m_Sf5zKQEloI4LqDYc\r\n"));
+
             const string captured = "\"https://claude.com/cai/oauth/authorize?code=true&client_id=x&redirect_uri=http%3A%2F%2Flocalhost%3A58392%2Fcallback&state=abc\" \r\n";
             Assert.Equal("https://claude.com/cai/oauth/authorize?code=true&client_id=x&redirect_uri=http%3A%2F%2Flocalhost%3A58392%2Fcallback&state=abc",
                 ClaudeAuth.ParseCapturedUrl(captured));
+        }
+
+        /// <summary>The whole way with a stand-in CLI that prints like 2.1.355 and calls BROWSER.</summary>
+        [Fact]
+        public async System.Threading.Tasks.Task LoginProcess_ReportsBothUrls()
+        {
+            var dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "ca-login-" + System.Guid.NewGuid().ToString("n"));
+            System.IO.Directory.CreateDirectory(dir);
+            try
+            {
+                var cli = System.IO.Path.Combine(dir, "claude.cmd");
+                System.IO.File.WriteAllText(cli, "@echo off\r\necho Opening browser to sign in\r\necho If the browser didn't open, visit:\r\n"
+                    + "echo https://claude.ai/oauth/authorize?z-abc\r\n"
+                    + "call \"%BROWSER%\" \"https://claude.com/cai/oauth/authorize?code=true&state=1\"\r\nset /p code=\r\n");
+                using (var login = new ClaudeLoginProcess(cli, console: false))
+                {
+                    login.Start();
+                    for (var i = 0; i < 100 && (login.ManualUrl == null || login.BrowserUrl == null); i++)
+                        await System.Threading.Tasks.Task.Delay(100);
+                    Assert.Equal("https://claude.ai/oauth/authorize?z-abc", login.ManualUrl);
+                    Assert.Equal("https://claude.com/cai/oauth/authorize?code=true&state=1", login.BrowserUrl);
+                }
+            }
+            finally
+            {
+                for (var i = 0; i < 20 && System.IO.Directory.Exists(dir); i++)
+                {
+                    try { System.IO.Directory.Delete(dir, recursive: true); }
+                    catch (System.IO.IOException) { await System.Threading.Tasks.Task.Delay(100); }
+                    catch (System.UnauthorizedAccessException) { await System.Threading.Tasks.Task.Delay(100); }
+                }
+            }
         }
 
         [Fact]

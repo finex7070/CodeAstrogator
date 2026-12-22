@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using CodeAstrogator.Core;
+using Newtonsoft.Json.Linq;
 using Xunit;
 
 namespace CodeAstrogator.Tests
@@ -254,6 +255,26 @@ namespace CodeAstrogator.Tests
         }
 
         [Fact]
+        public void BackgroundTasksChanged_TellsAgentsFromCommands()
+        {
+            // line shape measured against CLI 2.1.355
+            var tasks = new NdjsonParser().ParseLine("""{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a1","run_id":"r","task_type":"local_agent","subagent_type":"general-purpose","description":"Read the docs","start_time":1,"accepts_messages":true},{"task_id":"b1","run_id":"r","task_type":"local_bash","description":"Tail the log","start_time":1}]}""")
+                .OfType<BackgroundTasksChangedEvent>().Single().Tasks;
+            Assert.Equal(new[] { true, false }, tasks.Select(t => t.IsAgent));
+        }
+
+        [Fact]
+        public void RefusedStopRequest_NamesTheTask_AGrantedOneIsSilent()
+        {
+            var parser = new NdjsonParser();
+            var failed = parser.ParseLine("""{"type":"control_response","response":{"subtype":"error","request_id":"astrogator-stop-a1","error":"No task found"}}""")
+                .OfType<TaskStopFailedEvent>().Single();
+            Assert.Equal("a1", failed.TaskId);
+            Assert.Equal("No task found", failed.Error);
+            Assert.Empty(parser.ParseLine("""{"type":"control_response","response":{"subtype":"success","request_id":"astrogator-stop-a1","response":{}}}"""));
+        }
+
+        [Fact]
         public void QueuedTaskNotification_ResultIsNotTheTurnEnd()
         {
             // Shape measured against CLI 2.1.280 (2026-09-23): a background task from the previous
@@ -488,6 +509,101 @@ namespace CodeAstrogator.Tests
         {
             var events = new NdjsonParser().ParseLine("{\"type\":\"error\",\"message\":\"boom\"}");
             Assert.Equal("boom", Assert.IsType<StreamErrorEvent>(Assert.Single(events)).Message);
+        }
+
+        // ── unexpected shapes ────────────────────────────────────────────────────
+
+        [Fact]
+        public void ErrorLine_WithAPlainString_BecomesStreamError()
+        {
+            var events = new NdjsonParser().ParseLine("{\"type\":\"error\",\"error\":\"overloaded\"}");
+            Assert.Equal("overloaded", Assert.IsType<StreamErrorEvent>(Assert.Single(events)).Message);
+        }
+
+        [Fact]
+        public void SlashCommands_AsObjects_AreReadByName()
+        {
+            var events = new NdjsonParser().ParseLine(
+                """{"type":"system","subtype":"init","session_id":"s1","slash_commands":[{"name":"a"},"b",null,[]]}""");
+            Assert.Equal(new[] { "a", "b" }, Assert.IsType<SessionInitEvent>(Assert.Single(events)).SlashCommands);
+        }
+
+        [Fact]
+        public void Result_WithOddFields_StillEndsTheTurn()
+        {
+            // the end of the turn must not get lost over a statistic
+            var events = new NdjsonParser().ParseLine(
+                """{"type":"result","num_turns":"n/a","usage":[],"modelUsage":3,"duration_ms":{},"session_id":"s1","result":["x"]}""");
+            Assert.Equal("s1", Assert.IsType<TurnResultEvent>(Assert.Single(events)).SessionId);
+        }
+
+        /// <summary>One line of every kind the parser reads, with the fields it reads.</summary>
+        private static readonly string[] KnownLines =
+        {
+            """{"type":"system","subtype":"init","session_id":"s","model":"m","cwd":"c","slash_commands":["a"],"skills":["a"]}""",
+            """{"type":"system","subtype":"api_retry","message":"m"}""",
+            """{"type":"system","subtype":"status","status":"s"}""",
+            """{"type":"system","subtype":"compact_boundary","compact_metadata":{"pre_tokens":1,"post_tokens":2}}""",
+            """{"type":"system","subtype":"task_started","task_id":"t","tool_use_id":"u","task_type":"x","is_backgrounded":true}""",
+            """{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"t","description":"d"}]}""",
+            """{"type":"system","subtype":"task_notification","task_id":"t","status":"s"}""",
+            """{"type":"stream_event","event":{"type":"message_start","message":{"id":"m"}}}""",
+            """{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text"}}}""",
+            """{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}}}""",
+            """{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"x","estimated_tokens":1}}}""",
+            """{"type":"stream_event","event":{"type":"content_block_stop","index":0}}""",
+            """{"type":"assistant","error":"e","message":{"usage":{"input_tokens":1,"output_tokens":2},"content":[{"type":"tool_use","id":"i","name":"n","input":{}}]}}""",
+            """{"type":"user","isReplay":false,"tool_use_result":{"agentId":"a","content":[{"type":"text","text":"x"}],"totalTokens":1},"message":{"content":[{"type":"tool_result","tool_use_id":"i","is_error":false,"content":[{"type":"text","text":"x"}]}]}}""",
+            """{"type":"result","num_turns":1,"is_error":true,"result":"r","total_cost_usd":0.1,"duration_ms":1,"usage":{"input_tokens":1},"modelUsage":{"m":{"contextWindow":1,"inputTokens":1}}}""",
+            """{"type":"prompt_suggestion","suggestion":"s","session_id":"s"}""",
+            """{"type":"control_response","response":{"subtype":"success","request_id":"astrogator-context-1","response":{"totalTokens":1,"percentage":1,"categories":[{"name":"n","tokens":1}],"memoryFiles":[{"path":"p","type":"t","tokens":1}],"mcpTools":[{"serverName":"s","tokens":1,"isLoaded":true}],"agents":[{"agentType":"a"}],"skills":{"skillFrontmatter":[{"name":"n"}]}}}}""",
+            """{"type":"error","message":"m","error":{"message":"m"}}""",
+        };
+
+        [Fact]
+        public void AnyFieldOfAnyType_NeverThrows()
+        {
+            var values = new[]
+            {
+                "null", "true", "7", "1.5", "123456789012345678901234567890", "\"text\"", "\"a<b|c\"", "\"2026-12-22T10:00:00Z\"",
+                "[]", "[1,null,\"a\",{}]", "{}", "{\"a\":{\"b\":1}}",
+            };
+            var tried = 0;
+            foreach (var line in KnownLines)
+            {
+                var paths = JObject.Parse(line).Descendants().Where(t => t is not JProperty).Select(t => t.Path).ToList();
+                foreach (var path in paths)
+                {
+                    foreach (var value in values)
+                    {
+                        var odd = JObject.Parse(line);
+                        odd.SelectToken(path)!.Replace(JToken.Parse(value));
+                        var parser = new NdjsonParser();
+                        parser.ParseLine("""{"type":"stream_event","event":{"type":"message_start","message":{"id":"m"}}}""");
+                        IReadOnlyList<ClaudeEvent> events = new ClaudeEvent[0];
+                        var ex = Record.Exception(() => events = parser.ParseLine(odd.ToString(Newtonsoft.Json.Formatting.None)));
+                        Assert.True(ex == null, path + " = " + value + " in " + line + ": " + ex);
+                        if (path != "type") // … and is read field by field, without needing the safety net
+                            Assert.DoesNotContain(events, e => e is UnknownEvent);
+                        tried++;
+                    }
+                }
+            }
+            Assert.True(tried > 1000, "only " + tried + " variants");
+        }
+
+        [Fact]
+        public void DateLikeText_StaysAsWritten()
+        {
+            var parser = new NdjsonParser();
+            // `git log -1 --format=%cI` used to show as "12/22/2026 16:00:00"
+            var result = Assert.IsType<ToolResultEvent>(Assert.Single(parser.ParseLine(
+                """{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"2026-12-22T10:00:00-05:00"}]}}""")));
+            Assert.Equal("2026-12-22T10:00:00-05:00", result.Summary);
+
+            var use = Assert.IsType<ToolUseEvent>(Assert.Single(parser.ParseLine(
+                """{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Edit","input":{"old_string":"2026-12-22T10:00:00.120Z"}}]}}""")));
+            Assert.Equal("""{"old_string":"2026-12-22T10:00:00.120Z"}""", use.Input.ToString(Newtonsoft.Json.Formatting.None));
         }
     }
 }

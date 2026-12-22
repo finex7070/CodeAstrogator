@@ -9,7 +9,7 @@ namespace CodeAstrogator.Core
         /// <summary>
         /// Builds the CLI <c>@</c>-reference for a file. The CLI's @-parser stops at the
         /// first whitespace, so a path containing a space (e.g. a Windows profile like
-        /// "C:\Users\Jan Huels\…", where pasted screenshots land under LocalAppData) would
+        /// "C:\Users\Jane Doe\…", where pasted screenshots land under LocalAppData) would
         /// otherwise be truncated and the file silently dropped. We wrap such paths in
         /// quotes — <c>@"C:\a b\f.png"</c> — which the CLI accepts; the optional <c>#L</c>
         /// line suffix stays outside the quotes (<c>@"…\f.cs"#L10-20</c>). Space-free paths

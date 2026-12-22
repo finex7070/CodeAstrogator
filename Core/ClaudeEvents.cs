@@ -298,8 +298,18 @@ namespace CodeAstrogator.Core
     public sealed class BackgroundTaskInfo
     {
         public string TaskId { get; set; } = "";
+        /// <summary><c>local_bash</c> (a command), <c>local_agent</c> (a subagent), monitors, workflows …</summary>
         public string? TaskType { get; set; }
         public string? Description { get; set; }
+
+        public bool IsAgent => TaskType == "local_agent";
+    }
+
+    /// <summary>The CLI refused our request to stop a task (see <see cref="StreamJsonInput.BuildStopTaskRequest"/>).</summary>
+    public sealed class TaskStopFailedEvent : ClaudeEvent
+    {
+        public string TaskId { get; set; } = "";
+        public string Error { get; set; } = "";
     }
 
     /// <summary>

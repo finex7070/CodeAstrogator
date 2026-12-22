@@ -25,8 +25,6 @@ namespace CodeAstrogator.Core
 
             var psi = new ProcessStartInfo
             {
-                FileName = request.ExecutablePath,
-                Arguments = BuildArguments(request),
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
@@ -35,6 +33,7 @@ namespace CodeAstrogator.Core
                 StandardOutputEncoding = Encoding.UTF8,
                 StandardErrorEncoding = Encoding.UTF8,
             };
+            CliStart.Apply(psi, request.ExecutablePath, BuildArguments(request));
 
             if (!string.IsNullOrEmpty(request.WorkingDirectory))
                 psi.WorkingDirectory = request.WorkingDirectory;
@@ -55,12 +54,12 @@ namespace CodeAstrogator.Core
             process.OutputDataReceived += (_, e) =>
             {
                 if (e.Data != null)
-                    onStdoutLine(e.Data);
+                    Deliver(onStdoutLine, e.Data, stderrTail.Add);
             };
             process.ErrorDataReceived += (_, e) =>
             {
                 if (e.Data != null)
-                    stderrTail.Add(e.Data);
+                    Deliver(stderrTail.Add, e.Data, null);
             };
 
             process.Start();
@@ -117,6 +116,33 @@ namespace CodeAstrogator.Core
                     WasCancelled = cancelled,
                     StdErrTail = stderrTail.ToString(),
                 };
+            }
+        }
+
+        /// <summary>
+        /// Hands one output line over without letting an exception out: it would surface on the output callback's
+        /// thread, where nothing catches it and .NET Framework ends the process — Visual Studio. The line is lost,
+        /// the next ones still arrive. The problem goes to the trace output and, via <paramref name="report"/>,
+        /// into the stderr tail, so a turn that fails afterwards names it.
+        /// </summary>
+        internal static void Deliver(Action<string> sink, string line, Action<string>? report)
+        {
+            try
+            {
+                sink(line);
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    System.Diagnostics.Trace.TraceError("Code Astrogator: processing a line of CLI output failed: " + ex);
+                    report?.Invoke("[Code Astrogator] processing a line of CLI output failed: "
+                        + ex.GetType().Name + ": " + ex.Message);
+                }
+                catch
+                {
+                    // a broken trace listener must not undo the point of this method
+                }
             }
         }
 

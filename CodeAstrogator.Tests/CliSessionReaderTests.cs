@@ -34,6 +34,13 @@ namespace CodeAstrogator.Tests
             "{\"type\":\"user\",\"uuid\":\"u2\",\"timestamp\":\"2026-11-23T12:55:00Z\",\"entrypoint\":\"cli\","
             + "\"message\":{\"role\":\"user\",\"content\":\"remove one sentence\"}}";
 
+        /// <summary>Measured with CLI 2.1.355 (a run in such a folder with an empty config directory).</summary>
+        [Theory]
+        [InlineData("C:\\Temp\\M\u00FCller_\u00C4pp \u00E9.x\\\u00DF\u65E5\u672C", "C--Temp-M-ller--pp---x----")]
+        [InlineData(@"C:\Projects\Sample.Shop\", "C--Projects-Sample-Shop")]
+        public void ProjectFolderName_ReplacesEverythingButAsciiLettersAndDigits(string cwd, string expected) =>
+            Assert.Equal(expected, CliSessionReader.MungePath(cwd));
+
         [Fact]
         public void PanelPrompts_StoredAsContentBlocks_AreImported()
         {
@@ -72,6 +79,18 @@ namespace CodeAstrogator.Tests
             var msg = CliSessionReader.BuildUserMessage("Plain prompt\n\nwith two paragraphs", "u1", "ts");
             Assert.Equal("Plain prompt\n\nwith two paragraphs", msg.Value<string>("text"));
             Assert.Null(msg["attachments"]);
+        }
+
+        [Fact]
+        public void Timestamps_AndDateArguments_StayAsWritten()
+        {
+            // a date token would turn "…Z" into "11/23/2026 12:54:02" (no zone → the page reads it as local time)
+            var tool = AssistantWrite.Replace("\"file_path\":\"lorem.txt\"", "\"since\":\"2026-11-23T12:00:00.500-05:00\"");
+            File.WriteAllLines(_file, new[] { PanelPrompt, tool });
+            var session = CliSessionReader.ImportTranscript(_file)!;
+
+            Assert.Equal("2026-11-23T12:54:02.446Z", session.Messages[0].Value<string>("ts"));
+            Assert.Equal("2026-11-23T12:00:00.500-05:00", session.Messages[1]["input"]!.Value<string>("since"));
         }
     }
 }

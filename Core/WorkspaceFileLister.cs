@@ -21,6 +21,14 @@ namespace CodeAstrogator.Core
             ".git", ".vs", ".idea", "bin", "obj", "node_modules", "packages", "dist", "out", "TestResults",
         };
 
+        private static readonly HashSet<string> UnityGeneratedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Library", "Temp", "Logs",
+        };
+
+        private static bool Is(string dir, string name) =>
+            string.Equals(Path.GetFileName(dir), name, StringComparison.OrdinalIgnoreCase);
+
         public static IReadOnlyList<WorkspaceEntry> List(string? root, int maxEntries = 2000)
         {
             var result = new List<WorkspaceEntry>();
@@ -55,12 +63,14 @@ namespace CodeAstrogator.Core
                     result.Add(new WorkspaceEntry { Path = Combine(rel, name), IsDir = false });
                 }
 
+                // A Unity project's generated folders hold far more files than the project itself.
+                var isUnity = Array.Exists(dirs, d => Is(d, "Assets")) && Array.Exists(dirs, d => Is(d, "ProjectSettings"));
                 foreach (var dir in dirs)
                 {
                     if (result.Count >= maxEntries)
                         break;
                     var name = Path.GetFileName(dir);
-                    if (ExcludedDirs.Contains(name))
+                    if (ExcludedDirs.Contains(name) || (isUnity && UnityGeneratedDirs.Contains(name)))
                         continue;
                     result.Add(new WorkspaceEntry { Path = Combine(rel, name), IsDir = true });
                     queue.Enqueue((dir, Combine(rel, name)));

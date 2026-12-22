@@ -375,6 +375,18 @@ namespace CodeAstrogator.Tests
             Assert.Null(rejected.BuildUpdatedInput());
         }
 
+        [Theory]
+        [InlineData("a\nb\nc", "a", true)]          // the last lines of a file without a final line break
+        [InlineData("a\nb\nc\n", "a\n", false)]     // the empty line after the final break is still there
+        [InlineData("a\nb\nc", "a\nc", false)]
+        [InlineData("a\nb", "a\nX", false)]
+        public void TurnReview_DeletionAtTheEnd_IsRecognised(string oldText, string newText, bool pastEnd)
+        {
+            var input = new JObject { ["file_path"] = "x.cs", ["content"] = newText };
+            var hunk = Assert.Single(EditReviewSession.Build("Write", input, () => oldText).Hunks);
+            Assert.Equal(pastEnd, hunk.IsPastEnd(newText.Split('\n').Length));
+        }
+
         [Fact]
         public void TurnReview_Write_AppliedAnchor_UsesNewFileCoordinates()
         {
@@ -403,6 +415,28 @@ namespace CodeAstrogator.Tests
             var review = EditReviewSession.Build("Write", new JObject { ["file_path"] = "f.cs", ["content"] = current }, () => baseline);
             review.AcceptPending();
             Assert.Equal(current, review.BuildUpdatedInput()!.Value<string>("content")); // byte-for-byte, CRLF intact
+        }
+
+        // A file without a final line break: the line above an undone change at the end is the last one in only one of
+        // the two texts, so its break must come from the original (else a lone \n in a CRLF file, or a stray \r at the end).
+        [Theory]
+        [InlineData("a\r\nb\r\nc\r\nd", "a\r\nB\r\nc", "a\r\nB\r\nc\r\nd")]        // undo the deleted last line
+        [InlineData("a\r\nb\r\nc", "a\r\nB\r\nc\r\nd\r\ne", "a\r\nB\r\nc")]         // undo appended lines
+        [InlineData("a\r\nb\r\nc", "a\r\nB\r\nc\r\n", "a\r\nB\r\nc")]               // undo an added final break
+        [InlineData("a\r\nb\r\nc\r\n", "a\r\nB\r\nc", "a\r\nB\r\nc\r\n")]           // undo a removed final break
+        [InlineData("a\nb\nc\nd", "a\nB\nc", "a\nB\nc\nd")]
+        public void TurnReview_KeepFirst_UndoLastChange_KeepsTheLineBreaks(string baseline, string current, string expected)
+        {
+            var review = EditReviewSession.Build("Write", new JObject { ["file_path"] = "f.txt", ["content"] = current }, () => baseline);
+            Assert.Equal(2, review.Hunks.Count);
+            review.Hunks[0].State = HunkState.Accepted;
+            review.Hunks[1].State = HunkState.Rejected;
+            Assert.Equal(expected, review.BuildUpdatedInput()!.Value<string>("content"));
+
+            // and the other way round: the kept change at the end is exactly what Claude wrote
+            review.Hunks[0].State = HunkState.Rejected;
+            review.Hunks[1].State = HunkState.Accepted;
+            Assert.Equal(current.Replace("B", "b"), review.BuildUpdatedInput()!.Value<string>("content"));
         }
 
         [Fact]

@@ -50,7 +50,7 @@ flagged.
 # Install: close VS, double-click bin\Release\net472\CodeAstrogator.vsix
 # (overinstalls the old version). Debugging: F5 → Experimental Instance.
 # Test the UI in isolation: open WebUI\index.html in the browser (mock adapter).
-# JS syntax check after each change: node --check WebUI\app.js (and WebUI\qr.js)
+# JS syntax check after each change: node --check WebUI\app.js (and WebUI\stage.js, WebUI\qr.js)
 ```
 Checked against **Claude Code CLI 2.1.178** (full re-verification 2026-06-17; earlier baseline
 2.1.161/2.1.162 — re-test flags/endpoints on CLI update). **2.1.178 re-test summary:** `--effort`
@@ -88,8 +88,11 @@ still holds**: measured at `tools/call` time, `old_string` was still on disk and
   shape as `ClaudeUsageClient` so no console flash), parses the `--permission-mode` choice list and
   yields `AskPermissionModeArg` = `"manual"` when offered, else **null** (omit the flag = the old
   behaviour, which is correct on those CLIs). `ClaudeSessionService` resolves it before mapping the mode
-  and `MapPermissionMode` returns it for both the review case and UI "ask"; a failed probe reports
-  "unknown" and keeps the legacy behaviour. `OnOptionsChanged` invalidates the cache (the exe path may
+  and `MapPermissionMode` returns it for both the review case and UI "ask". **A failed probe is not cached
+  (2026-12-22)**: it is retried once, then the last good result for that exe is used (`IsFallback`). It used to be
+  cached as "unknown" and omit the flag, i.e. "Ask before edits" silently ran in `auto` until VS restarted.
+  `Known = false` (mode list not readable — not the same as an old CLI without `manual`) now passes `manual`
+  anyway: asking is what the user chose, and a CLI that rejects the value fails visibly. `OnOptionsChanged` invalidates the cache (the exe path may
   have changed). Covered by `CliCapabilitiesTests` (both help shapes + unreadable output).
 
 ## Structure / code map
@@ -102,10 +105,14 @@ still holds**: measured at `tools/call` time, `old_string` was still on disk and
   `ModelCatalog` + `ClaudeModelCatalog` (models.json defaults + local cache + CLI probe, see
   "Model catalog / CLI model probe"),
   `ClaudeExecutableLocator` (CLI discovery + auth probe), `ClaudeUsageClient` (limits/plan),
-  `WorkspaceFileLister` (@-mention file list), `IPermissionBridge` + `McpPermissionBridge`
+  `WorkspaceFileLister` + `WorkspaceFileSearch` (@-mention search), `FileReferenceResolver` (file links in answers),
+  `ChatModeSettings` (a tab's model and mode), `IPermissionBridge` + `McpPermissionBridge`
   (in-process MCP server for `--permission-prompt-tool`, Phase 1, see "Permission hook"),
   `CliSessionReader` (CLI session discovery + transcript import, see "Remote Control";
-  remote control itself now lives in `Services/RemoteTerminalLauncher` — interactive console, see "Remote Control"),
+  the live mirror is `RemoteTranscriptMirror`, a prompt on its way to the remote session `RemotePromptQueue`),
+  `EditReview/TurnReviews` ("Review edits at end of turn" of one tab), `IChatTab` (what those parts need from the tab),
+  `CliStart` (starts the CLI, also as an npm `.cmd` shim — see "Starting the CLI"), `NetworkPaths` (UNC/device paths),
+  `EnclosingGitignore` (ignore rules above the solution folder, for the checkpoints),
   `GitCheckpointService` (shadow-repo file checkpoints per turn + rewind, see "File checkpoints / rewind"),
   `CliCommandRunner` + `ClaudePluginClient` + `ClaudeMcpClient` + `SkillCatalog` + `ClaudeSettingsFiles`
   (plugins/skills/MCP management, see "Plugins, skills & MCP panel"), `ToastContent` (notification texts),
@@ -114,6 +121,11 @@ still holds**: measured at `tools/call` time, `old_string` was still on disk and
 - `Bridge/AuthController.cs` — sign in / out, account state (`auth.*`).
 - `Bridge/WebViewBridge.cs` — the chat host: §3 message contract host-side, thread marshaling, everything the
   chat tabs share; `Bridge/ChatSession.cs` — one chat tab (nested `WebViewBridge.ChatSession`, see "Chat tabs").
+- `Bridge/RemoteControl.cs` — Remote Control of one tab: start, adopt, prompts, import at the end. Split out of `ChatSession`
+  together with `Core/EditReview/TurnReviews` on 2026-12-22 (4,360 → 3,240 lines). Both see the tab only through a small
+  interface (`IRemoteControlHost`, `ITurnReviewHost`, both on `Core/IChatTab`) and the CLI / editor through
+  `RemoteControlCli` / `ITurnReviewEditor`, so they are tested without VS (`RemoteControlTests`, `TurnReviewsTests`).
+  They have no thread checks of their own: `ChatSession` checks in the interface members that need the UI thread.
 - `Services/` — `ThemeService` (VS colors → CSS vars), `SessionHistoryStore`
   (JSON persistence), `ActiveDocumentTracker` (`IVsMonitorSelection` → active editor file),
   `WindowsToastNotifier` (Windows notifications, see "Windows notifications (toasts)"; texts in `Core/ToastContent`).
@@ -122,7 +134,7 @@ still holds**: measured at `tools/call` time, `old_string` was still on disk and
   Effort, Theme, Verbosity, Restore last session, AutoAddActiveFile, IncludeSelectedLines,
   ActiveFileOnByDefault, the three repo-fetch opt-ins);
   definitions in `CodeAstrogatorExtension.cs` (see "Unified Settings").
-- `WebUI/` — index.html / app.css / app.js / qr.js (dependency-free; mock adapter when the
+- `WebUI/` — index.html / app.css / app.js / stage.js / qr.js (dependency-free; mock adapter when the
   host is missing; qr.js = own QR encoder for the remote link).
 
 ## Notice/announcement + update banner (2026-06-10, generalized + remote-gated + update check 2026-06-16)
@@ -156,8 +168,7 @@ still holds**: measured at `tools/call` time, `old_string` was still on disk and
   builds `NOTICE_SOURCE_URL`/`UPDATE_SOURCE_URL` from it (fallback = `finex7070/CodeAstrogator`/`master`,
   if config.js is missing, e.g. browser isolation test). **Only changeable before the build** (it is bundled
   into the VSIX; no runtime/settings override) → change, rebuild, reinstall.
-- **Working phrases in config.js:** `CPFC_CONFIG.workingPhrases` (the "Space Astrogator" one-liners next to the
-  rocket). `app.js` filters out empty/non-string entries and otherwise uses the fallback `["Working…"]`
+- **Phrases in config.js:** `CPFC_CONFIG.workingPhrases` and the other lists of the astronaut (see "Rocket stage"). `stage.js` filters out empty/non-string entries and otherwise uses the fallback `["Working…"]`
   (if config.js is missing/empty). Editable like the rest of the config: before the build.
 - **Opt-in / consent (privacy) — one popup for every opt-in:** Every repo fetch is a network call →
   **gated**. Persisted in `AstrogatorOptions.NoticeFetchEnabled`/`NoticeFetchDecided`,
@@ -240,6 +251,10 @@ still holds**: measured at `tools/call` time, `old_string` was still on disk and
   for the "Update ready" banner, close VS.
 - **Open / known:** cancelling the save prompt after "Restart now" leaves `Relaunch` set — the next normal
   close then restarts VS after installing. Unsigned VSIX (as published) installs fine per-user.
+
+- **Withdrawn release (2026-12-22):** a staged version that is newer than GitHub's latest release was taken back → it is
+  deleted (`StageResult.Withdrawn`) and `update.staged` with an **empty version** hides the banner. No answer from
+  GitHub (offline, rate limit) changes nothing.
 
 ## Settings window layout (2026-10-02)
 - Every block is a **card** (`Section(title, params UIElement[])` in `AstrogatorSettingsWindow`): bold
@@ -356,7 +371,7 @@ still holds**: measured at `tools/call` time, `old_string` was still on disk and
    `claude plugin …`, plus MCP servers via `claude mcp …`) — **next**; plan in `docs/plugins-skills-plan.md` (2026-11-06).
 6. ~~**Multiple sessions as tabs**~~ — **built for 1.4.0** (2026-11-18, see "Chat tabs"); plan in
    `docs/multi-session-tabs-plan.md`. Still to be verified in real VS (only build, tests and the browser mock so far).
-   Follow-ups: per-tab model/effort/permission mode, keyboard shortcuts for tabs, lazy restore of background tabs.
+   Per-tab model/mode and tab shortcuts followed on 2026-12-22. Still open: lazy restore of background tabs.
 
 Done (2026-06-03): `session.rename` + limits `resets_at` tooltips; theme fix
 (inline vars), copy context menu, Ctrl+V file/image paste, dynamic slash menu +
@@ -372,8 +387,11 @@ compact_boundary evaluation) — details in the respective sections below.
   `auth.login { state, … }`, `auth.required { message }`; web→host `auth.login|open|code|cancel|logout|refresh`.
   Details: section "Sign-in".
 - **Chat tabs (1.4.0, 2026-11-18)** — every session message carries **`tab`** (both directions; `manage.*` excepted);
-  host→web `tabs.state { tabs: [{ id }], activeId, max }`, `session.title { title }`; web→host `tab.new`,
-  `tab.select { id }`, `tab.close { id }`. Details: section "Chat tabs".
+  host→web `tabs.state { tabs: [{ id }], activeId }`, `session.title { title }`; web→host `tab.select { id }`. Details: section "Chat tabs".
+- **Strip, history, archive (2.0.0)** — web→host `chat.new`, `chat.move { id, before }`, `chat.toHistory { id }`, `chat.archive { id | sessionId }`,
+  `session.load { sessionId }` (history or archive), `tab.draft { draft }`, `archive.listRequest`, `archive.search { query }`, `archive.delete { sessionId }`;
+  host→web `session.list { sessions, archived }`, `archive.list { sessions }`, `archive.matches { query, hits }`, `session.id { sessionId }`,
+  `session.init.transcriptFollows`. Details: section "Chat strip, history and archive".
 - **`manage.*` — "Plugins, skills & MCP" panel (2026-11-10, read-only so far; see `docs/plugins-skills-plan.md`).**
   web→host `manage.load { tab }` (`installed` | `discover` | `skills` | `mcp` | `marketplaces`) and
   `manage.details { id }`; host→web `manage.plugins { installed }`, `manage.available { plugins, installedIds }`,
@@ -450,7 +468,7 @@ compact_boundary evaluation) — details in the respective sections below.
   Subagents: CLI 2.1.287 reports no cost for them at all (see "Subagent (Task tool) results"); their cost is
   inside the turn's. Tests: `TurnCostTests`.
 - **`background.tasks` (host → web) / `background.stop` (web → host), 2026-10-28** —
-  `background.tasks { tasks: [{ id, description }] }` replaces the list of background tasks still running
+  `background.tasks { tasks: [{ id, kind: "agent" | "task", description }] }` replaces the list of background work still running
   (bar above the composer; empty list hides it; re-sent on `ready`). `background.stop { id }` stops one (see
   "Background tasks outlive the turn").
 - **`tool.stop` (web → host) / `tool.stopFailed` (host → web), 2026-10-28** — `tool.stop { id }`: the
@@ -631,9 +649,18 @@ compact_boundary evaluation) — details in the respective sections below.
   transcript live (todo cards stay open). (v0.4.3: before this, Normal vs Detailed only
   differed in the thinking-card default and didn't update existing cards.) Persisted in the
   Unified Settings. A `.mm-hint` line under the gear popover segment describes each level.
-- **`files.listRequest` (web → host) / `files.list` (host → web)** `{ files: [{path, isDir}] }`
-  — workspace file list for the `@`-mention autocomplete (BFS, bin/obj/.git/… excluded,
-  max. 2000 entries, 30 s cache host-side).
+- **`files.search { id, query }` (web → host) / `files.matches { id, files: [{path, isDir}] }` (host → web)** — the
+  `@`-mention list for the text typed so far (2026-12-22; replaces `files.listRequest`/`files.list`). See "`+` menu & @-mentions".
+- **`files.resolve { id, refs[], refresh }` (web → host) / `files.resolved { id, hits: { ref: {path, line, column, isDir} } }`
+  (host → web), 2026-12-22** — which paths named in an answer exist. `editor.openFile` gained optional `line`/`column`. See
+  "Transcript display → File links".
+- **`session.search { query }` (web → host) / `session.matches { query, hits: [{id, snippet}] }` (host → web), 2026-12-22** —
+  full-text search of the history panel (prompts and answers, `SessionHistoryStore.Search`); titles are filtered by the page.
+- **`rewind.undo { id, force }` (web → host) / `rewind.undoable { id|null }`, `rewind.undoConfirm { id, files[] }`,
+  `rewind.undone { id }` (host → web), 2026-12-22** — see "File checkpoints / rewind → Undo rewind". `checkpoint.restored`
+  gained `noteId`.
+- **`permission.decision` with `behavior: "deny"` carries `reason` (2026-12-22)** instead of a ready-made `message`; the host
+  words what Claude gets ("The user rejected this and said: …") and puts the reason into the "Permission denied" note.
 - **`options.open` (web → host)** `{}` — "Advanced options…" entry at the bottom of the
   gear popover; the host opens Tools → Options → Code Astrogator → General
   (`Package.ShowOptionPage`). The mock shows a system note instead.
@@ -643,16 +670,10 @@ compact_boundary evaluation) — details in the respective sections below.
 - **Installed version line (v0.5.1)** — directly below the "Changelog…" entry, a `.appearance-version`
   div renders `Version <x.y.z>` from the `appVersion` already carried by `session.init`
   (`GetInstalledVersion()` in `WebViewBridge.cs`). Hidden when `appVersion` is empty (e.g. mock).
-- **`session.delete` (web → host) (v0.4.2)** `{ sessionId }` — trash button per history row (revealed on
-  hover, `.hi-delete`), gated by a **confirmation modal** (`openConfirmModal`, reusable; the
-  Delete button is styled `.modal-btn.danger`). Host: `HandleSessionDelete` → `SessionHistoryStore.Delete`
-  (returns `(deleted, wasCurrent)`); if the **active** session was deleted it behaves like "new chat"
-  (`ResetSession` + `SendSessionInit`); always re-sends `session.list` so an open popover refreshes.
-  `.history-item` is now a `<div>` (was a `<button>`) so the delete button can nest without invalid markup.
-  The CLI keeps its own conversation store, so a deleted session may still be `--resume`-able.
+- **`session.delete` is gone (2.0.0):** chats are deleted in the archive (`archive.delete`). The reusable confirmation is `openConfirmModal`.
 - **Turn-running guard (v0.5.1):** switching/clearing the conversation mid-turn would orphan the live CLI
   process (`ResetSession`/`AttachToRecord` don't stop it — events would land on the wrong session). So
-  `HandleSessionNew` / `HandleSessionLoad` and `HandleSessionDelete` (active session only) bail via
+  `HandleSessionNew` (`/clear`; since 2.0.0 loading opens a chat of its own instead) bails via
   `TurnRunningBlocks(action)` → `PostSystemNote("Stop the current turn first…")` while `_session.IsBusy`
   (covers both *working* and *waiting-permission*). Client mirrors it: `isTurnActive()` =
   `status === "working" || "waiting-permission"`; `applyStatus` disables **New chat** + **remote** while
@@ -737,9 +758,13 @@ compact_boundary evaluation) — details in the respective sections below.
   2. it prints `If the browser didn't open, visit: <url>` — redirect = Anthropic's code page
      (`platform.claude.com/oauth/code/callback`), so it works on **any device**: shown as **QR code** + "Copy
      link"; the page shows a code, the panel's code field writes it to stdin (`Paste code here if prompted >`);
+     CLI 2.1.355 prints the URL on a **line of its own** below `visit:`; the output is parsed as a whole
+     (`ClaudeAuth`), line by line the QR code and "Copy link" were missing (fixed 2026-12-22);
   3. exit 0 = signed in; exit 1 + `Login failed: …` on stderr (e.g. a wrong code: "That code wasn't accepted …").
   Only https URLs on claude.com / claude.ai / anthropic.com are opened or shown (`ClaudeAuth.IsSignInUrl`). Should a
   CLI stop calling `BROWSER`, the button falls back to the code-page URL (paste flow).
+- **Capture script and user name:** `open-browser.cmd` writes next to itself (`%~dp0`) — a literal path broke with non-ASCII
+  characters in the user name. A code entered after the CLI has ended is answered with an error, not swallowed.
 - **Expired login detection:** the CLI answers a turn without a valid login with a synthetic assistant message
   tagged **`"error": "authentication_failed"`** ("Not logged in · Please run /login") and a failed result with the
   same text → `TurnResultEvent.AuthFailed` (parser; also when only the result text asks for `/login` or says "OAuth
@@ -757,13 +782,59 @@ compact_boundary evaluation) — details in the respective sections below.
   starting with "bad" a rejected one). Against the real CLI **only with `CLAUDE_CONFIG_DIR` on a temp folder** —
   never sign Jan's real CLI out.
 
+## Chat strip, history and archive (2.0.0, 2026-12-22)
+Design rationale: **`docs/tabs-archive-plan.md`**. Replaces the three hand-made tabs of 1.4.0; how one chat works inside (routing by `tab`,
+`ChatSession`, checkpoints, toasts, …) is still the section "Chat tabs" below.
+- **A chat is in exactly one place:** the **strip** (header, at most 10, `Core/ChatStrip`), the **history** or the **archive**. All moves are in
+  `Bridge/ChatPlaces.cs` (partial `WebViewBridge`). Header: `[chats…][history][new]` … `[archive][gear]`.
+- **Order:** new and loaded chats go to the far left; the rightmost falls into the history. Nothing else reorders by itself — not a click, not a
+  prompt. Drag & drop does (pointer events, `beginStripDrag`; HTML5 drag belongs to the file drop). Dropping on the history / archive
+  button, the right-click menu and the middle click take a chat out; there is no ✕.
+- **How many are visible** is the page's business (`fitStrip`: ~90 px each, measured on resize only). What does not fit is on top of the
+  history panel. Always visible, and never pushed out by the host (`ChatSession.IsInUse`): the active chat and those that work, wait, have
+  background tasks, a review, a queued prompt, unsent text (`tab.draft`) or Remote Control. Too many of those → they shrink (`.squeezed`).
+- **New chat** reuses one that nobody has used (`IsUnused`); `/clear` (`session.new`) still empties the current one in place.
+- **Lazy:** a chat in the background gets only `session.init { transcriptFollows: true }`; transcript and MCP listener come with `Show()`.
+  All chats of the strip share one `claude agents` call on a start (`SharedRemoteControlCli`). **Remote Control: at most 3** (`ChatStrip.MaxRemote`).
+- **Restart:** `openTabs` / `activeTab` in the history file are the strip. "Open the last chat" off → the strip comes back with a new chat in front.
+- **History file format 2:** no 50-chat cap any more (it dropped chats silently). A file without `format` is from before 2.0.0: it is copied to
+  `<file>.bak` once (removed after 30 days), its strip is filled with the 10 latest chats, a note says where the rest went. Until the panel
+  has restored the strip (`StripRestored`), a save writes the strip and the format **as read** — the sweep saves files of closed workspaces.
+- **Archive = `Services/ArchiveStore`:** `history\<key>.archive\<id>.json` per chat; `index.json` is only a cache and repairs itself from the files
+  (another VS window may write there, too). Moving writes the target first, then removes the source; an interruption leaves the chat twice,
+  `ResolveDuplicates` keeps the one last worked on (one of the strip always).
+- **Tidying up (`Services/ChatHousekeeping`, rules in `Core/ChatLifetime`):** on `ready`, a workspace switch, when a panel opens (at most every
+  30 s), after a settings change and once a day; `RetentionService` does the deletions for workspaces that are not open (not in a file from before 2.0.0: opening it does that, with the note). Archives by last
+  activity (ours or the transcript's file time, whichever is later); chats of the strip are never archived by age.
+- **Deleting follows the CLI.** "Delete chats for good after" **is** Claude Code's `cleanupPeriodDays` (`Core/ChatCleanupSettings`; default 30, at least 1,
+  "never" = 3650; managed > local > project > user, an override is shown and locks the field). Written only on "Done", never while a
+  dropdown previews. The archive period is always shorter (`EffectiveArchiveDays`). A chat whose transcript is gone is deleted here, too
+  — **only on evidence**: every project folder could be read, the CLI has at least one of our chats (`CliIsReliable`), none has this id, it is
+  older than an hour, and either it is past the period or the workspace's own project folder still has other transcripts. A missing
+  folder deletes nothing. A chat without a CLI session goes by age.
+- **Archive mark = the CLI's:** `~/.claude/projects/<project>/<id>/archived.json` `{"archived":true,"at":"…"}` (`Core/CliTranscripts`). Undocumented on the website; it
+  is what `archiveSession` / `unarchiveSession` of the Agent SDK 0.3.355 write and `/resume` of CLI 2.1.355 reads (measured with made-up
+  sessions; there is no CLI command for it). Archived there → archived here on the next tidying up, and the other way round.
+  **On CLI updates:** check that file and what `deleteSession` removes (`<id>.jsonl` + folder `<id>/`). Whether the desktop app uses the
+  same mark is unknown.
+- **Delete (archive only)** removes the CLI's transcript, our file, then the checkpoints (`GitCheckpointService.DeleteSnapshotsAsync`, by
+  session id and by the shas in the messages). Refused while `claude agents` lists the session as running; a transcript in use → nothing is deleted.
+- **`session.id` (host→web):** a new chat's record gets the CLI's id at the end of its first turn; the page kept the old one, so renaming
+  such a chat was not saved and the lists did not recognize it.
+- **Checked:** unit tests (`ChatLifetimeTests`, `ChatStripTests`), the browser mock, and one run on a **copy** of a real history (105 chats, 18,928
+  messages: all still there, 64 archived, file 7.8 → 2.5 MB). **⚠ Needs manual VS verification:** drag & drop inside the tool window,
+  Alt+digits, the first start with an old history file.
+
 ## Chat tabs — several sessions in one panel (1.4.0, 2026-11-18)
+**The strip, its limit, the ✕ / "+", the history panel and the restart are described above since 2.0.0**; the rest applies unchanged.
 Design rationale and the phase plan: **`docs/multi-session-tabs-plan.md`**. Current state:
-- **What:** up to **3 chat tabs** in the header (they replace the title): title + status marker each, ✕ (with a
-  confirmation while the tab's turn runs or its end-of-turn review is pending), "+" while fewer than 3. Rename =
-  the pencil of the active tab or a double-click on its title (the old `#btn-rename` is gone). One tab looks like
-  the old title (no ✕). Markers: spinner = working · orange = needs you (permission / question / plan) · green =
-  finished while you were elsewhere (cleared when the tab is shown) · red = error · accent = Remote Control.
+- **What:** one chat per tab, title + status marker each. Rename = the pencil of the active chat or a double-click on its title. A single
+  chat looks like a title. Markers: spinner = working · orange = needs you (permission / question / plan) · green =
+  finished while you were elsewhere (cleared when the tab is shown) · red = error. **Remote Control button on each tab**
+  (2026-12-22, user request; it was in the header): appears like the pencil on hover of the **active** tab (on a narrow background tab it would cover the
+  spot you click to switch), and stays on any tab in the accent color while on or armed (it replaces the accent marker). While on,
+  a click selects a background tab, on the active one it folds the panel. Collapsed,
+  not `display: none`, so the Tab key still reaches it.
 - **Host split:** `Bridge/WebViewBridge.cs` = the **chat host** (one per tool window: WebView, `Post`, options,
   usage meters, theme/fonts, model catalog, banners, `ManagementPanel`, workspace switching, active document,
   attachments from outside the page, and the **shared** `SessionHistoryStore`, `GitCheckpointService`,
@@ -777,18 +848,27 @@ Design rationale and the phase plan: **`docs/multi-session-tabs-plan.md`**. Curr
   (`TabFor` → `ChatSession.HandleMessage`; unknown/absent → the active tab), the rest is shared. **Exception:**
   `manage.*` uses `tab` for the plugins panel's own tabs — both sides skip those (`isPanelMessage`).
   A closed tab posts nothing more (`_closed`), and the page drops messages of unknown tabs.
-- **Global vs. per tab:** model, effort, permission mode, Ultracode and the auto-accept/review toggles stay
-  **persisted options** (every tab re-mirrors them, `SyncAllTabsFromOptions`); **plan mode is per tab**
-  (`mode.set` carries the tab). The Model · Mode pill shows the active tab.
-- **History store:** no single `Current` any more — several records are **open** (one per tab); empty records are
-  never listed or saved; open ones come first and are never cut by the 50-session cap. **One chat, one tab:**
-  `session.load` of a chat open in another tab selects that tab (host, `TabShowing`); `session.delete` of such a
-  chat goes to the tab that holds it (refused while its turn runs, else that tab starts fresh). The history panel
-  marks those chats ("open") and switches to their tab on click — even while the active tab is busy.
-- **Restart:** the history file also stores `openTabs` (chat ids, tab order) and `activeTab`; with "Restore last
-  session" on, the next start (and a workspace switch) reopens them (`RestoreOpenTabs`, once per store, only
-  while the panel is untouched). Files from before tabs fall back to the old "most recent chat". **Deviation:**
-  background tabs are restored eagerly, not lazily (the transcripts are already in memory; measure if it matters).
+- **Global vs. per tab:** model, effort, permission mode and Ultracode **belong to the tab** (since 2026-12-22,
+  `Core/ChatModeSettings`, `ChatSession.HandleModeChange`); the auto-accept/review toggles stay **persisted options** shared by all
+  (`SyncAllTabsFromOptions`). The last choice is also the start value of the next new tab (the `Default…` options). Open
+  tabs get theirs back after a restart (`SessionRecord.Mode`, saved **for open chats only**): a chat opened from the history
+  runs in the tab's mode, so an old one never silently returns in Bypass. Approving a plan switches only that tab to
+  Auto-accept. The Model · Mode pill shows the active tab.
+- **Keyboard (2026-12-22):** Ctrl+Page Up/Down and Alt+1…9 (0 = the tenth) switch between the visible chats. **Ctrl+.** goes to the next open approval or question
+  (also in another tab); a pill does the same while one is out of view. On a permission card reached that way single keys
+  answer: A approve / accept all, Shift+A always, O open in editor, R reject, W reject with a reason, Esc back to the prompt.
+  The keys are bound to `.key-focus`, which only the jump sets — a click on a card or typing never turns them on, and key
+  repeat is ignored, so nothing is approved by accident. **⚠ Needs manual VS verification** (does VS let the keys through?).
+- **Find in chat (Ctrl+F, 2026-12-22):** until then Ctrl+F opened **WebView2's own find bar**. That is a separate native window;
+  inside VS, clicking elsewhere while it was open left the keyboard stuck in it until VS was restarted (user report with
+  1.4.6; the host has no API in our SDK version to close it). The page now takes Ctrl+F, F3 and Ctrl+G itself (window capture
+  listener, `preventDefault`) and shows `#find-bar`, part of the transcript area. Matches are `Range`s marked with the CSS
+  Custom Highlight API — no DOM changes while an answer streams; text is joined across inline elements, never across blocks; the
+  content of collapsed cards is not searched. A `MutationObserver` refreshes at most every 400 ms without moving the view. Esc closes it from
+  anywhere (menus and dialogs first); a tab switch searches the other chat. `AreBrowserAcceleratorKeysEnabled` stays on: off
+  would also take zoom and reload. **⚠ Needs manual VS verification.**
+- **History store:** no single `Current` any more — the records of the strip are **open**; empty records are never listed or saved.
+  **One chat, one tab:** loading a chat that is in the strip selects it (`TabShowing`) — two CLI processes must not resume one session.
 - **Workspace switch:** waits until **no** tab has a running turn or remote session; then all tabs but the first
   close (their chats stay in the old workspace's history, saved with its open tabs) and the new workspace's saved
   tabs are restored.
@@ -805,10 +885,15 @@ Design rationale and the phase plan: **`docs/multi-session-tabs-plan.md`**. Curr
   `CloseAllTurnReviews`).
 - **Toasts:** tags are per tab (`t2-turn`, `t2-<request id>`, then process-scoped `p<pid>-…`); a click brings VS
   up and selects that tab (`WindowsToastNotifier` now passes the clicked toast's tag).
-- **Remote Control:** one at a time (`RemoteRunsInOtherTab`; the header button is disabled on the other tabs);
-  the tab running it is locked, the others stay usable; its panel shows only on that tab; a tab running it cannot
-  be closed. On start every tab adopts a still-running background session **of its own chat**; importing the ones
-  that ended while VS was closed happens once (first tab).
+- **Remote Control:** in **up to 3 chats at the same time** (since 2026-12-22; it used to be one). Every tab has
+  its own background session (own CLI process, own link/QR), mirror and prompt queue; the tab running it is locked, the
+  others stay usable; the panel shows the active tab's session; a chat running it cannot leave the strip. A workspace switch and a
+  sign-out wait until all of them have ended. Exception: the **console** variant (CLI without `--bg`) stays limited to one
+  tab (`RemoteConsoleInOtherTab`) — it does not tell its session id, so the import at the end could not tell two apart. On start
+  every tab adopts a still-running background session **of its own chat** and imports the one that ended while VS was
+  closed (the first tab also those of chats no tab shows) — the first tab used to import all, which left another tab's view
+  on the old state. The docs limit Remote Control to one session **per Claude Code process** and name no limit across
+  processes. **⚠ Two sessions at once still need a manual check against the real CLI.**
 - **Same workspace:** a short hint (once per window) when a tab starts a turn while another one works.
 - **WebUI:** per-tab state lives on tab objects; `T` = the tab in context (the active one, or — while a host message
   is handled — the message's tab, `inTab`). The per-conversation fields of `state` are **accessors onto `T`**
@@ -818,7 +903,7 @@ Design rationale and the phase plan: **`docs/multi-session-tabs-plan.md`**. Curr
   caret are saved per tab, a background tab's queued prompt is sent from that saved text. The browser mock runs one
   simulated session per tab (`createMock(tabId)`).
 - **Contract:** host→web `tabs.state { tabs: [{ id }], activeId, max }`, `session.title { title }` (the strip
-  follows the auto-title of a new chat); web→host `tab.new`, `tab.select { id }`, `tab.close { id }`.
+  follows the auto-title of a new chat); web→host `tab.select { id }` (`tab.new` / `tab.close` are gone since 2.0.0).
   **Deviation from the plan:** `tabs.state` carries no `title`/`state`/`unseen` — the page derives title and
   markers from the tab's own session messages.
 
@@ -835,9 +920,8 @@ Design rationale and the phase plan: **`docs/multi-session-tabs-plan.md`**. Curr
   version but consent decided = upgrade from ≤ 1.2.1 → the current version's section; nothing to show → record.
 - **Contract:** host→web `whatsnew.show { version, entries: [{ version, date, markdown }] }`; web→host
   `whatsnew.seen { version }` — sent **when shown** (shown = seen; it never repeats, even if VS closes with it open).
-- **Rendering:** `renderChangelog` in app.js — the chat's `renderMarkdown` has no `###` headings and flattens
-  nested lists, so the popup has its own small renderer for CHANGELOG's subset (headings, `- ` / `  - ` items,
-  indented continuation paragraphs; inline formatting through `renderInline`, which escapes).
+- **Rendering:** the chat's `renderMarkdown` with `refs: false` (its own small renderer went when that one learned headings
+  and nested lists, 2026-12-22).
 
 ## Plugins, skills & MCP panel (1.3.0, 2026-11-10)
 Design rationale, the verified CLI facts and the phase log: **`docs/plugins-skills-plan.md`**. Current state:
@@ -867,13 +951,43 @@ Design rationale, the verified CLI facts and the phase log: **`docs/plugins-skil
     min-height: 0`). The tab strip's `overflow-x: auto` makes its flex minimum height 0 — with the real Discover
     catalog the list squeezed the tabs away entirely (user report, fixed before release; the 5-row mock never
     overflowed — test the sheet in a short window).
+- **Reloading (2026-12-22):** the page keeps list and scroll position until the new list is there (rows of a running action
+  stay "Working…" so long); the host reads a list again when it was requested during a read. A plugin without
+  details can still be updated and removed.
 - **Testing without touching the user's setup:** set `CLAUDE_CONFIG_DIR` to a temp folder (marketplaces, plugins,
   `.claude.json` and settings all move there) and use a temp workspace; that is how phases 1 and 4 were verified.
+
+## Undoing a change at the end of a file (2026-12-22)
+Found while testing in Visual Studio: keep one change, undo the deletion of the last line of a CRLF file without a final line break → a lone `\n`
+before the restored line. `LineDiff` keeps the `\r` on each line and the last line has none, so an unchanged line that is last in only one of the two
+texts has the wrong break once the change below it is undone (appended lines undone: a stray `\r` at the end of the file). `ReconstructUnit` now
+takes that line from the original. Tests: `TurnReview_KeepFirst_UndoLastChange_KeepsTheLineBreaks`.
+
+## Rocket stage (2026-12-22)
+User request. Replaces the "working" line at the end of the transcript. `WebUI/stage.js` (`AstroStage.create`) + `app.css` "Rocket stage"; the host
+only knows the switch `ShowRocketStage` (`appearance.state.showStage`).
+- **A row of its own** (`#stage`, 94 px, no background) between the live lists and the composer; `margin-bottom: -9px` covers the composer's padding
+  and border, so the rocket stands on the border. Not an overlay: nothing in the transcript is ever covered. `pointer-events: none` except Stop.
+- **Rocket, astronaut and bubble sit in the middle of the panel** (`--ship: max(38px, 50% - 170px)`, user decision 2026-12-22); only in a narrow panel
+  they move to the left edge. Stop stays at the right edge.
+- **The astronaut is the logo itself** (`logo.png`), cut with `clip-path` into body, head and waving forearm. A redrawn vector figure was rejected
+  (user: not the same robot). Only the eyes and the other mouths are drawn over it (`FACE`, in logo coordinates). **A new `logo.png` needs new clip
+  paths and face coordinates.** The face in the window is the same picture, zoomed to the visor.
+- **States:** app.js `renderStage` → `stage.set(tabId, idle | work | ask | error, "done" | "stopped")`. `pos` 0 beside the rocket · 1 aboard ·
+  2 in the air walks step by step towards `goal`; a change of mind takes effect after the current step. Another chat than before → shown at once, no
+  show (`place`). Landing waits 600 ms, so a queued prompt or a follow-up turn goes on flying. He jumps *behind* the rocket (user decision), shrinking to
+  fit behind the hull. The turn never waits for any of this.
+- **Lines** come from `config.js` (`workingPhrases`, `idlePhrases`, `askingPhrases`, `landedPhrases`, `stoppedPhrases`, `errorPhrases`). New content
+  brings a new working line, at most every 5 s; idle lines change every 16 s.
+- **Plain line** (`.stage.plain`: text + Stop, only during a turn): switched off, or panel lower than 400 px. **Still:** reduced motion and a hidden page
+  jump to the end state; under reduced motion the sky stands still, too.
+- **Cost:** transform and opacity only; landed, nothing runs except a short gesture every few seconds.
 
 ## Stop button & prompt queue (2026-11-04)
 - **Pure web-side** (`app.js` "Prompt queue", `index.html` `.send-slot`, `app.css`) — no new host↔web message:
   a queued prompt reaches the host as an ordinary `prompt.send` once the turn is over.
-- **Stop lives in the working indicator** (the rocket line at the bottom of the transcript): a small
+- **Since 2026-12-22 Stop lives in the rocket stage** (`.sg-stop`, right edge, always in view; see "Rocket stage"). Before that:
+- **Stop lived in the working indicator** (the line with the rocket at the bottom of the transcript): a small
   "■ Stop" pill (`.wi-stop` → `requestStop`) — user decision 2026-11-04 (a first version floated it above
   the send button). **Right-aligned since 1.2.1** (`margin-left: auto`): right after the one-liner it moved
   with every dot step (1 → 3 dots) and every phrase change. The dots also reserve the width of "···" (an
@@ -916,7 +1030,28 @@ Design rationale, the verified CLI facts and the phase log: **`docs/plugins-skil
   with the stop in the indicator: shown on working + waiting ("Waiting for your answer"), always the last
   transcript node, its click keeps the queued prompt + notify, a normal end still auto-sends.
 
+- **Stop works from the first moment (2026-12-22):** the turn used to become busy only once the CLI was about to
+  start, so a Stop during "Creating checkpoint…" (or the capability probe, or the ≤ 5 s wait for the previous
+  process) found nothing to stop: the chat said "Turn stopped" and the prompt ran anyway. The checkpoint is now the
+  `prepare` step **inside** `ClaudeSessionService.RunTurnAsync`, which takes the busy flag at once on the calling
+  thread; `StopTurn`/`Shutdown` also cancel `_startCts`. Such a turn ends with `ClaudeTurnExit.NeverStarted` (a
+  pending rewind note is kept for the next prompt, no "after" snapshot). An abandoned snapshot finishes on its own.
+  Same root cause, fixed with it: a workspace switch or tab close while a turn was starting.
+- **Slash commands during a turn (2026-12-22)** used to clear the input and vanish. They now take the composer's queue
+  slot (`T.slashCommand`) and run via `slash.run` at the turn's end; ✕/Esc/Stop/error as for a queued prompt.
+  `/clear`, `/help`, `/login`, `/logout` run at once. A `slash.run` that beats the busy flag is held in
+  `_deferredPrompt` like a prompt. While Remote Control is active, autocomplete and `runSlash` are locked like the "/"
+  button (the text stays in the input), and `HandleSlashRun` refuses on the host side.
+
 ## `+` menu & @-mentions (2026-06-03)
+- **Search on the host (2026-12-22, `Core/WorkspaceFileSearch`):** every change of the "@…" text sends `files.search`; the host
+  ranks the whole workspace (up to 50 000 entries — the page used to filter the first 2000 and missed the rest of a big
+  repo). Order: the file's name, its start, a word in it, its initials ("gcs"), any part, a folder name, the letters in
+  order; with a slash the start of the path, then folder and file abbreviated ("co/git"). Unity's `.meta` files come last.
+  `WorkspaceFileIndex` keeps the list (10 s; an older one is used at once and renewed in the background). Until the answer
+  arrives the old list stays on screen, and Enter then takes the best hit of the **new** one.
+- **Unity projects:** `Library`, `Temp` and `Logs` are skipped when `Assets` and `ProjectSettings` lie next to them.
+- Paths with spaces are inserted as `@"…"`, for folders with the caret inside the quotes (drill-down).
 - *Add file…* → file picker (`attach.files` → `attach.added` chips).
 - *Add context…* → inserts `@` at the caret; `@` autocomplete opens (files + folders,
   filter while typing, folder selection drills further). Typing `@` directly triggers it too.
@@ -969,11 +1104,10 @@ Design rationale, the verified CLI facts and the phase log: **`docs/plugins-skil
 
 ## Retention / on-disk cleanup (2026-07-13, checkpoints added 2026-08-28)
 - **What:** optional auto-cleanup of the data areas under `%LocalAppData%\CodeAstrogator`:
-  chat **history** sessions (per-workspace `history\<key>.json`) and pasted-**image** files (`pasted\`).
-  Two independent settings, `AstrogatorOptions.HistoryRetentionDays` (default **90**) /
-  `PastedRetentionDays` (default **30**) (int days, **`0` = keep forever**). Presets in
+  pasted-**image** files (`pasted\`), `AstrogatorOptions.PastedRetentionDays` (default **30**, int days, **`0` = keep forever**), and
+  checkpoints. **Chats follow Claude Code's own period since 2.0.0** (`HistoryRetentionDays` is gone) — see "Chat strip, history and archive". Presets in
   `RetentionDayChoices` = {0,7,14,30,60,90,180,365}.
-- **Settings UI:** "History & storage" section in `AstrogatorSettingsWindow` — two combos
+- **Settings UI:** "History & storage" section in `AstrogatorSettingsWindow` — combos
   (`MakeRetentionCombo`/`SelectRetention`/`SelectedRetention`) mapping friendly labels ("Never" / "N days")
   to the day ints. Persisted as `Int32` in the store; copied in `CodeAstrogatorPackage.Copy`.
 - **When it runs:** `CodeAstrogatorPackage.RunRetentionCleanup()` — on **VS startup** (after `LoadSettings`)
@@ -983,14 +1117,13 @@ Design rationale, the verified CLI facts and the phase log: **`docs/plugins-skil
   - *Pasted:* deletes files in `pasted\` with `LastWriteTimeUtc` older than the cutoff.
   - *Checkpoints:* `GitCheckpointService.PruneAllAsync` — third window
     `CheckpointRetentionDays` (default **30**); see the "File checkpoints / rewind" section.
-  - *History:* rewrites each `history\*.json`, dropping sessions whose `updatedAt` is older than the cutoff
-    (unparseable timestamps are **kept** — never delete on ambiguity); a file emptied of sessions is deleted.
-    Only rewrites when something was actually removed.
-- **Consistency with the live store:** `SessionHistoryStore.LoadFrom(path, retentionDays)` applies the **same**
-  cutoff at load time (skips expired sessions via `RetentionService.IsExpired`), so the current workspace's
-  in-memory view + next `Save()` match the sweep regardless of ordering/races. `WebViewBridge` passes
-  `GetOptions().HistoryRetentionDays`. (Deleting an old pasted image is fine for the attachment-preview
-  feature — a missing file already renders as a plain, non-expandable chip.)
+  - *History:* `ChatHousekeeping.SweepAll` — every workspace, only chats the CLI has deleted; holds `FileLock` over read and write.
+
+- **History files are written atomically (2026-12-22, `Core/AtomicFile`):** temp file + `File.Replace`. A kill during the
+  old `File.WriteAllText` left truncated JSON; the next load gave an empty store and the next save **erased every chat
+  of the workspace**. Now a damaged file is copied to `<file>.corrupt-<time>` before anything is written, and a locked
+  one is read again before the first save (`_unread`, its chats are merged in); both are reported as a banner
+  (`TakeLoadProblem`). `SessionHistoryStore.FileLock` serializes load, save and the retention sweep in this process.
 
 ## File checkpoints / rewind (2026-08-28)
 Desktop-app parity feature: every message can be rewound to. Plan + research on how Claude Desktop /
@@ -1004,8 +1137,22 @@ the VS Code extension behave: `docs/git-checkpoints-plan.md`.
   local `user.name`/`user.email` (commits without a global git identity) and `commit.gpgsign=false`.
   A `meta.json` next to it records the original workspace path.
   The user's own `.git` is never touched — git always excludes a directory called `.git` from
-  `add -A`; the project's `.gitignore` files apply automatically, and a project **without** one gets
+  `add -A`; the project's `.gitignore` files apply automatically, and a project to which **no** `.gitignore` applies gets
   a default exclude list in `info/exclude` (bin/obj/.vs/node_modules/…).
+- **Byte-exact (2026-12-22).** The project's `.gitattributes` apply in the shadow repo, too, so `* text=auto` normalized line
+  endings on `add` and a rewind wrote them back differently. `info/attributes` (which beats every `.gitattributes`)
+  is `* -text -ident !working-tree-encoding`. Projects with attributes get their index rebuilt once
+  (`EnsureExactBytesAsync`, config `ca.exactBytes`) — the first checkpoint after the update takes longer. New snapshots carry
+  the trailer `ca-exact-bytes: 1`; against an older, converted one, differences only in line endings are not changes, and
+  a restore from it runs without the attributes file, so the project's own conversion applies as it did then.
+- **`.gitignore` above the solution (2026-12-22, `EnclosingGitignore`).** The work-tree is the solution folder, so git never
+  saw the ignore files between it and the outer repo's root. Their rules are rewritten relative to the solution and go into
+  `info/exclude`, after the filter block (a whitelist's `!*.cs` would bring `bin/obj` back). Ignored entirely when the
+  outer repo ignores the solution folder itself — everything would be excluded.
+- **Nested git repositories (2026-12-22).** `add -A` records a folder with its own `.git` as a link (its files were not covered), or
+  fails when it has no commit yet. `AddNestedReposAsync` adds their files one by one, listed by the nested repo itself
+  (`ls-files -c -o --exclude-standard`, so its own ignore rules count) and run through the same filter; the folders are
+  excluded from `add -A` by a block in `info/exclude`. A snapshot that only has the link leaves the files of that repo alone.
 - **A snapshot is a parentless commit behind its own ref.**
   `GIT_INDEX_FILE=<gitdir>\ca-index git add -A` → `write-tree` → `commit-tree <tree>` (no `-p`) →
   `update-ref refs/ca-checkpoints/<session>/<messageId>-pre|-post`. Consequences that drove the
@@ -1041,14 +1188,34 @@ the VS Code extension behave: `docs/git-checkpoints-plan.md`.
     index with `update-index --force-remove`, then writes the tree again. Without that second step a
     path that was tracked *before* the filter changed would stay in, because an ignore rule doesn't
     untrack anything. Size-based drops are additionally recorded as literal paths in `info/exclude`
-    (no pattern can express a size) and are re-included automatically once a file shrinks.
-    A rewind never touches filtered files.
+    (no pattern can express a size). **Before every snapshot `StillOversizedPaths` keeps only those still over the
+    limit on disk (2026-12-22)** — git never looks at an ignored path again, so until then a file that was too big
+    once stayed out for good, also after the limit was raised.
+    A rewind never touches filtered files. For that every snapshot names what it left out because of its size
+    (commit-message lines `ca-oversized: <path>`): a big file replaced by a small one has a new creation time and
+    would look "created since" → deleted by the rewind. Snapshots without these lines (before 2.0.0) only have the creation-time check.
   - **Objects get packed.** `gc.auto=256` (instead of the earlier `0`) plus `MaintainAsync`
     (`gc --auto --quiet`, fire-and-forget after the post-turn snapshot). `gc.pruneExpire=1.hour.ago`
     cleans up the one orphan the oversized path leaves behind on its *first* snapshot, where the blob
     is written before we know its size — otherwise git would keep it for two weeks.
   - Existing oversized objects stay reachable through the snapshots that already reference them, so
     only retention or "Delete all checkpoints now" reclaims them.
+- **The private index repairs itself (2026-12-22).** A `ca-index.lock` left by a killed git blocked every later
+  checkpoint without a word. It is removed when nobody has it open and it is older than 2 s (age and
+  deletion go through one file handle, never the path — git may have renamed the file meanwhile, and a missing
+  path is "old"). A damaged index, or one naming blobs a gc removed, is
+  rebuilt once with the
+  first-snapshot timeout. Before every gc, `refs/ca-keep/index` pins what the index holds (git doesn't know `ca-index` as
+  a root; a preview creates no ref). Other VS instances wait on `Checkpoints\<hash>.lock`.
+- **Moves and casing (2026-12-22).** A move keeps the creation time, so it looked like "existed before" and stayed next to the
+  restored original. It is undone only with identical, non-empty content, the old path gone and an NTFS change time
+  after the checkpoint; renamed **and edited** files stay (`RestoreResult.LeftInPlace`, listed in the rewind note).
+  `D Foo.cs` + `A foo.cs` is one `M` (`CurrentPath` = present spelling); it used to delete the file.
+- **Results are per file (2026-12-22).** `Error` = no file was rewound; anything partial is in `Skipped` + `SkipReasons`
+  (tooltip in the rewind note). The conversation is marked as discarded only after the files were rewound. Links are
+  checked in every folder up to the workspace root (git follows junctions). Pathspecs are `:(literal)` — `[id]` is a
+  folder name. Switching the dialog's scope clears files + ticks and disables both rewind buttons until the answer for
+  that scope arrives (a quick click used to rewind the other scope's list).
 - **Git LFS bypassed everything (found 2026-10-29: 15.8 GB of checkpoints, 15.6 GB of it `.git/lfs`).**
   The project's `.gitattributes` (`*.png filter=lfs …`, in Unity projects also `*.prefab`/`*.unity`/`*.asset`)
   applies in the shadow repo too, and the clean filter comes from Git for Windows' **system** gitconfig. So
@@ -1100,7 +1267,17 @@ the VS Code extension behave: `docs/git-checkpoints-plan.md`.
 - **Restore is non-destructive.** `RestoreAsync` first snapshots the current state to
   `…/safety-<utc>`, then diffs target..safety (`--no-renames`, so a rename is an add + a delete):
   status `A` → delete the file, everything else → `git checkout <sha> -- <path>` (pathspecs chunked
-  to stay under the Windows command-line limit). "Redo" = restore the safety snapshot.
+  to stay under the Windows command-line limit).
+- **Undo rewind (2026-12-22).** The rewind note keeps what it takes to go back (`undo`: the safety snapshot's sha, the
+  checkpoint it went to, the touched paths). The button sits on the newest rewind not undone yet, as long as no prompt
+  followed (`UndoableRewind`); after that it would mix two states. Exactly the touched files are restored
+  (`RestoreAsync(…, exact: true)` — no filter guessing: a file the rewind brought back keeps its old creation time through
+  NTFS tunneling and would be taken for one the filter had left out). Files changed since the rewind are named first
+  (`rewind.undoConfirm`). Discarded messages carry `rewoundBy` = the note's id, so undoing one rewind doesn't bring
+  back an earlier one's.
+- **What the next prompt tells Claude about a rewind** lives on the chat (`SessionRecord.RestoreNote`, persisted) since 2026-12-22.
+  It was a field of the tab: after switching the chat the wrong one got it, and a restart lost it. Two rewinds in a row
+  are both mentioned.
 - **Skipped paths.** Symlinks/junctions (also a file under one) and **hard-linked** files are never
   written through; they are counted and reported as "restored the code, but skipped N files" (same
   behaviour as the CLI). Hard links are detected via `GetFileInformationByHandle`.
@@ -1192,7 +1369,44 @@ the VS Code extension behave: `docs/git-checkpoints-plan.md`.
 - If a `--resume` still fails with "No conversation found", the session ID is
   discarded and the turn is **automatically restarted fresh once**.
 
+- **Page reload / crash mid-turn (2026-12-22):** `SendInitialSession` used to attach the session again, which killed the
+  running CLI process. It now only attaches when the session is not attached yet, and `RepostRunningTurn` brings back
+  the status, the answer being streamed and the **open permission/question cards** (`PendingPermission.Card`) — the CLI
+  blocks on those. `ClaudeChatWindowControl.OnProcessFailed`: renderer gone → reload the page; browser process gone → new
+  WebView2 on the same bridge (`AttachWebView`; tabs and turns live on); more than 3 crashes a minute, or a failed
+  init → message + "Try again". GPU/utility processes are restarted by WebView2 itself. **⚠ Needs manual VS verification**
+  (kill the `msedgewebview2.exe` renderer / browser process of the panel in the Task Manager while a turn runs).
+- **Only our page may talk to the bridge (2026-12-22):** `OnNavigationStarting` cancels every navigation away from
+  `https://codeastrogator.local/` (a web link dropped onto the panel), `OnWebMessageReceived` ignores other origins.
+- **Unexpected CLI output (2026-12-22):** an exception in `OutputDataReceived` ends the process on .NET Framework, i.e.
+  Visual Studio. `NdjsonParser` reads every field tolerantly and reports the rest as `UnknownEvent`;
+  `ClaudeCliProcessHost.Deliver` keeps handler exceptions in (trace + stderr tail), and `ClaudeSessionService` guards its
+  events, so a failing listener cannot keep a `result` from ending the turn.
+- **Dates in JSON:** use `NdjsonParser.ParseJson` (`DateParseHandling.None`), not `JObject.Parse`, for anything that goes
+  back to the CLI or is shown. Newtonsoft rewrites ISO strings (format, time zone), which changed the arguments of
+  approved tool calls — an Edit on such a line then failed.
+
 ## Transcript display (decisions from 2026-06-03)
+- **Markdown blocks (2026-12-22, `renderBlocks`/`renderList` in app.js):** headings, nested lists (2 spaces are enough, also
+  under "1."), task boxes, quotes, rules, code blocks inside list items, numbering that goes on after a code block
+  (`start`), hard line breaks. An unclosed code block runs to the end (a cut-off answer). Nesting is limited to 10 levels.
+  **A prompt is shown as typed** (`{ user: true }`): its line breaks stay (they used to collapse into spaces) and `# …` is
+  no heading.
+- **File links (2026-12-22):** `Core/Foo.cs:42`, `Foo.cs#L12`, `Foo.cs(12,5)` in text, inline code or a Markdown link open in
+  the editor at that line. The page only marks candidates (`data-ref`); the host checks which exist
+  (`Core/FileReferenceResolver`), and only those become links — a bare "Foo.cs" when exactly one file has that name.
+  What is missing is asked for once more at the end of the turn: Claude names files before creating them. **Security:** the
+  text is the model's and is looked up without a click, so UNC/device paths and mapped drives are never touched (Windows
+  would send the user's credentials to `\\host`) unless the workspace itself lies there. A click goes through
+  `HandleOpenFile`, i.e. `FileOpenRouter`: nothing is ever run.
+- **Inline markdown (2026-12-22):** `renderInline` parks inline code and link tags behind `\0N\0` placeholders before the
+  emphasis regexes run (they used to pair the `_` of a URL with the one in `target="_blank"`). `*`/`_` count only at
+  word boundaries. Only http/https/mailto become `<a>`; other targets show the text, the target is in the tooltip.
+- **Following the transcript (2026-12-22):** `tab.atBottom` is a pinned flag, not a measurement at append time.
+  Scrolling updates it (`syncPinned`); a viewport size change (growing composer, bars above it, window resize) re-pins
+  (`onTranscriptResize`); content that changes by itself (expanding a card) only re-measures.
+- **Narrow statusbar (2026-12-22):** container steps in em (they follow the UI font size): bars → plan badge →
+  separators and short labels ("S 12%"); the status text gets an ellipsis last.
 - **Date + time on hover (2026-11-23):** every user / assistant / system bubble has a `title` tooltip with when it was
   written (`formatMsgTime`, the OS locale's medium date + short time, e.g. "23.11.2026, 14:35"): stored and mirrored
   messages use their `ts`, a live one the moment it is rendered.
@@ -1329,6 +1543,9 @@ the VS Code extension behave: `docs/git-checkpoints-plan.md`.
     thread). This also takes down the CLI's stdio MCP servers — they die with the CLI anyway.
   - **WebUI:** when the status goes `ready`/`error`, every tool card still showing its spinner is marked
     **stopped** (`finalizeRunningToolCards`: neutral square glyph, dashed border, console no longer live).
+  - **Approved commands (2026-12-22):** the permission card replaces the tool card, so console, stop button and output go
+    there (`toolCardFor`); a command that needed an approval used to show none of them. The output is recorded with the
+    card (`RecordPermissionOutput`). Edits and plans show theirs only on an error.
   - **Per-command stop button** (square, in the card head next to the status) appears with the live console
     (i.e. only for foreground `local_bash` tasks). `tool.stop` → the bridge looks the command up
     (`_shellCalls`: tool name + command from `tool_use`, task id from `task_started`), lists the direct
@@ -1383,6 +1600,15 @@ the VS Code extension behave: `docs/git-checkpoints-plan.md`.
     follow-up turn — otherwise it ends the idle process (`StopBackgroundTasks`: all tasks stop, the
     conversation is unaffected). When the process ends with tasks still listed, the session raises
     `BackgroundTasksChangedEvent { ProcessEnded }` → the bar clears + note "Background tasks stopped".
+  - **Agents are not tasks (2026-12-22, user report).** `background_tasks_changed` also lists subagents that run in the background —
+    current CLIs start most agents that way unless the model asks for `run_in_background: false`. Their launch ack ends the tool call within ms, so they
+    left the "Agent running" list and turned up as "Background task running". The bridge now sends `kind: "agent" | "task"` (from `task_type:
+    "local_agent"`), and the page shows agents in the agents list ("in background" + stop button), everything else in the background bar.
+    `local_bash` commands of an agent never appear in the list. **Stopping an agent:** control request `stop_task { task_id }`
+    (`TryStopTask`, `StreamJsonInput.BuildStopTaskRequest`), during a turn or between turns; before, stopping one agent ended *all* background
+    work, or failed while a turn ran. Measured with 2.1.355 (probe, Haiku): the agent and its command are reported as `killed`/`stopped`, another
+    agent and a background command go on, the CLI answers with a short follow-up turn. An error answer → `TaskStopFailedEvent` → note, the button works again. Also
+    used for tasks whose shell cannot be found (monitors). Undocumented for the CLI — re-check on CLI updates.
   - **Ends the idle process:** turn Stop (while a turn runs in it), a new chat / loading a session, a prompt
     with changed settings, closing the tool window (`Shutdown`).
   - **Race: prompt between a task's end and the follow-up's start (fixed 2026-10-28).** Measured against
@@ -1488,6 +1714,16 @@ the VS Code extension behave: `docs/git-checkpoints-plan.md`.
   (`CliCapabilities.SupportsNoSessionPersistence`; an unknown flag would fail the probe). Verified against 2.1.312:
   same `/usage` report, no file written. Files already written are left alone.
 
+### Starting the CLI (2026-12-22, `Core/CliStart`)
+Every start of the CLI goes through `CliStart.Apply`. An `.exe` is started directly. An npm install is a `claude.cmd`, which
+runs in **cmd.exe**: `CreateProcess` passed the arguments on unescaped, so a chat title with `&` cut the command line off
+(the rest ran as a command of its own) and `%PATH%` was expanded. Now `cmd.exe /d /v:off /s /c` with caret-escaped
+arguments — **twice**, because the shim passes `%*` on through a second parse. Measured with a shim like npm's.
+
+`CliSessionReader.MungePath` (the folder name below `~/.claude/projects` and in `%TEMP%\claude`): **every** character except
+ASCII letters and digits becomes `-`, umlauts included (measured 2.1.355); keeping umlauts cost the live console output,
+the remote mirror and the import in such folders.
+
 ## Persistent CLI mode — REMOVED in 0.8.0 (2026-09-23)
 - **Gone:** `Core/ClaudePersistentProcessHost`, the `UsePersistentCli` option, the "Advanced → Use a
   persistent CLI session" checkbox, `ClaudeSessionService.SetProcessHost`, the bridge's
@@ -1512,7 +1748,8 @@ the VS Code extension behave: `docs/git-checkpoints-plan.md`.
   `UltracodeEnabled`/`PermissionModeString`) and call `SaveOptions()` (no `OptionsChanged` →
   no loop). The `WebViewBridge` ctor seeds `_session.Settings` from these options. `session.new`
   does **not** reset the settings (`ResetSession` only nulls the `SessionId`), so they apply
-  across new chats; after a VS restart they come from the store. The settings window no longer shows Model/Effort
+  across new chats; after a VS restart they come from the store. **Per tab since 2026-12-22** — the options are only the
+  start value of a new tab, see "Chat tabs → Global vs. per tab". The settings window no longer shows Model/Effort
   (but carries the values through unchanged on Save, so they aren't overwritten).
 - The separate **plan-mode toggle was removed**: "Plan" in the permission radio is the same thing
   (`--permission-mode plan`) — two controls for one state was confusing.
@@ -1810,7 +2047,7 @@ the VS Code extension behave: `docs/git-checkpoints-plan.md`.
     `claude stop <id>` → `state: "stopped"` (conversation kept); `claude rm <id>` drops the registry entry — the
     transcript `.jsonl` stays (verified). The old `claude remote-control` **subcommand** is no longer listed and
     ignores `--help` (it starts a server — don't probe it with `--help`).
-  - **Flow:** `HandleRemoteStart` → `ClaudeWorkspaceTrust.EnsureTrusted` → `StartAsync` (`--bg [--resume] --remote-control
+  - **Flow:** `RemoteControl.Start` → `ClaudeWorkspaceTrust.EnsureTrusted` → `StartAsync` (`--bg [--resume] --remote-control
     "<chat title>"`, short id parsed via `ClaudeBackgroundSessions.ParseStartedId`). A monitor polls `logs` every 2 s until
     `ExtractRemoteUrl` finds the link, then every 3 s `agents --json --all` (busy/idle, the session id of a fresh
     session; **two** consecutive "gone/stopped" observations end it → `Ended` → the unchanged import + reload). Every
@@ -1820,17 +2057,17 @@ the VS Code extension behave: `docs/git-checkpoints-plan.md`.
     records the stamp). "End remote session" = `stop` + `rm`. `remote.openTerminal` → a PowerShell console with
     `claude attach <id>` (closing it leaves the session running). `Dispose` (window/VS closing) only stops the polling;
     on the next `ready` the bridge **re-adopts** a still-running background session of the current chat
-    (`TryAdoptRemoteSession`: `agents --json --all`, `kind background` + `sessionId` = current record) and locks the
+    (`RemoteControl.TryAdopt`: `agents --json --all`, `kind background` + `sessionId` = current record) and locks the
     panel again ("Remote control is still running for this chat"). An adopted session mirrors from its **first**
-    look (`_remoteMirrorFromStart`) — the phone may have moved the chat on while VS was closed.
+    look (`RemoteTranscriptMirror.Begin(fromStart: true)`) — the phone may have moved the chat on while VS was closed.
   - **Ended while VS was closed (fix 2026-10-29):** the end-of-session import only ran from the monitor's `Ended`,
     so a session that ended without VS watching — the user had Claude **shut the PC down** from the phone, VS died
     with it — never reached the history: the chat showed the state from before the remote start (plus later local
     turns), although the CLI transcript had everything (a local `--resume` turn even knew the remote turns). Such
     an entry stays in the registry as **`"state": "done"`** (no pid; CLI 2.1.312), `HasEnded` counts `done` too.
-    Now `TryAdoptRemoteSession` also takes every **ended** background entry whose `sessionId` is a chat of this
+    Now `TryAdopt` also takes every **ended** background entry whose `sessionId` is a chat of this
     workspace's history (`SessionHistoryStore.Contains`, current or archived), imports `<sessionId>.jsonl`
-    (`ImportEndedRemoteSession` → `SessionHistoryStore.Import`, the transcript is authoritative — it holds the local
+    (`IRemoteControlHost.ImportEndedSession` → `SessionHistoryStore.Import`, the transcript is authoritative — it holds the local
     turns too), reloads the view when it is the open chat (note "Remote session imported — it ended while Visual
     Studio was closed") and then `claude rm`s the entry, so it happens once. The monitor also `rm`s the entry when
     it sees the session end while VS runs (else the next start would import it a second time). `Import` keeps the
@@ -1868,21 +2105,33 @@ the VS Code extension behave: `docs/git-checkpoints-plan.md`.
       the remote session…"); history / new chat / slash / Model · Mode stay locked (they act on the local session). The
       prompt stays in the input (read-only, "Sending to the remote session…") until `remote.prompt { state: sent }`,
       then the live mirror shows it. Errors → notify, the text stays.
-    - **Contract:** host→web `remote.prompt { state: sending|queued|sent|error|cancelled, message? }`,
+    - **Contract:** host→web `remote.prompt { state: sending|queued|sent|error|cancelled, message?, held? }`,
       `remote.state.canPrompt`; web→host `prompt.send` (routed to the remote session while it runs),
       `remote.cancelPrompt`.
   - **Starting during a turn (2026-11-23):** two processes must not work on one conversation, so "Remote control"
     clicked while the tab's turn runs **arms** the start: `remote.state { state: "pending" }` → a banner "starts as soon
     as Claude has finished this turn" with **Cancel** (`remote.stop`), nothing locked, the turn goes on. The tab starts
     it from `OnTurnReleased` (busy flag down; a CLI follow-up turn keeps it pending); it wins over a prompt held at that
-    moment. A pending start counts as "runs in another tab"; a WebView reload re-announces it.
+    moment. A WebView reload re-announces it.
     A pending **end-of-turn review** no longer blocks the start (it did, so an armed start failed on the list its
-    turn had just built): starting remote control keeps the changes as they are, like "Keep all" (note in the chat).
+    turn had just built): starting remote control keeps the changes as they are, like "Keep all" (note in the chat) — only
+    once it really starts (CLI found, no other tab has it).
+  - **While `claude --bg` is starting (2026-12-22):** the chat belongs to the remote session from the click on
+    (`IsActive` covers `IsStarting`). A prompt (or slash command) that arrives then, or that was held at the turn's end, waits:
+    it goes to the remote session once it is up, or runs here if the start fails — the panel is unlocked at once in that
+    case (`stopped` + error notification instead of the `error` state). It used to run next to the start, a second writer on
+    the conversation. "End remote session" during the start ends the session as soon as it is up. The page has cleared
+    its input for such a prompt, so `remote.prompt` carries **`held: true`** (the page leaves the input alone) and a text that
+    can't be sent comes back with `composer.append`.
+  - **The mirror never runs on the UI thread (2026-12-22, `RemoteTranscriptMirror`):** it reads and parses the whole `.jsonl`
+    (100 MB+ in long chats) and did so under a lock the UI thread takes, too, which froze VS. Now one pass runs at a time,
+    outside the lock; a change meanwhile makes it run once more; a result read before the session changed is dropped. The
+    file watcher's last event may arrive after its timer is disposed — unhandled, that ended VS.
   - **`--resume` of a running session makes a copy (fix 2026-11-23, CLI 2.1.33x):** if the session is still running,
     `--bg --resume <id>` starts a **copy under a new session id** (help: "…or starts a copy and says so when the session
     is already running"). Right after a turn the panel's own `-p` process is still alive (prompt suggestion / background
     tasks), so an armed remote start wrote into a new transcript (`43f5e671…` next to `726d54a4…`) while the mirror
-    watched the old one — no live mirror; the end import then found "2 sessions". Now `HandleRemoteStart` awaits
+    watched the old one — no live mirror; the end import then found "2 sessions". Now the start awaits
     `ClaudeSessionService.ShutdownAsync()` before starting, and the monitor takes the session id from `agents --json`
     whenever it differs (not only when unknown), so the mirror follows a copy too.
   - **`state: "done"` is not the end (fix 2026-11-23, CLI 2.1.33x):** `agents --json` reports `"done"` after **every
@@ -1945,11 +2194,11 @@ the VS Code extension behave: `docs/git-checkpoints-plan.md`.
   (single-quoted path; `<args>` = `--resume <id> --remote-control` or just `--remote-control`) with
   `UseShellExecute=true` (its own console). Exposes `IsActive` / `StartedUtc` / `LastError` + an `Ended` event
   fired once (Interlocked) from `Process.Exited` or `EndAsync`. `EndAsync` = `taskkill /PID <id> /T /F` (the
-  shell spawns the node CLI child). `WebViewBridge.HandleRemoteStart` picks the resume id
+  shell spawns the node CLI child). `RemoteControl.Start` picks the resume id
   (`_history.Current.Id` iff `HasCliSession`), pre-accepts workspace trust, launches, posts `ready` +
-  `RemoteRunningMessage()`. `prompt.send` / attachment / selection adds are no-ops while `RemoteSessionActive`.
+  the status line. `prompt.send` / attachment / selection adds are no-ops while `RemoteControl.IsActive`.
   Bridge releases the launcher in `Dispose()`.
-- **Session reload on end (`OnRemoteTerminalEnded`, fired by `Ended`):** unchanged import path —
+- **Session reload on end (`RemoteControl.OnSessionEnded`, fired by `Ended`):** unchanged import path —
   `Core/CliSessionReader` maps cwd → CLI project folder (`~\.claude\projects\<munged>`, non-alphanumeric → `-`,
   case-insensitive drive letter), finds `*.jsonl` touched since `StartedUtc-10s`, imports into our message
   schema (assistant blocks of one message.id merged, tool_use cards with status from tool_result; meta/
@@ -1957,7 +2206,11 @@ the VS Code extension behave: `docs/git-checkpoints-plan.md`.
   latest (`remote.state stopped` first → UI unlocks before `session.init`/`transcript.load`). For a resumed
   session this is the same conversation, now advanced. **Pitfall (kept):** `GetSolutionDirectory()` is
   UI-thread-only — captured on the UI thread before the background discovery; `stopped` always sent via try/catch.
-- **UI:** Broadcast button left of history; active = panel over the transcript (status line + "End remote
+  **Only the remote session itself (2026-12-22, `ClaudeBackgroundSessions.SelectRemoteSessionFiles`):** every session
+  file touched meanwhile used to be imported, i.e. also the chats other tabs (or a terminal) worked on — their messages
+  were replaced, checkpoints lost, and this tab could end up on another tab's chat. Now the file with the remote
+  session's id; without one (old console way) everything no other tab owns.
+- **UI:** Broadcast button on the chat tab (until 2026-12-22 left of history); active = panel over the transcript (status line + "End remote
   session"). Locked then: composer (`canSend` + `input.disabled`), all composer controls (+, /, Model·Mode,
   attachment chips via `.remote-locked`) and Rename/History/New chat (`setRemoteLocked`); only the gear stays
   usable. Statusbar state `remote` (accent pulse). Host re-announces `remote.state ready` on WebView reload
@@ -1970,7 +2223,7 @@ the VS Code extension behave: `docs/git-checkpoints-plan.md`.
   for the first time and immediately starting a remote session therefore failed with that error.
   Fix: `Core/ClaudeWorkspaceTrust.EnsureTrusted(dir)` pre-sets `projects[dir].hasTrustDialogAccepted
   = true` in `~/.claude.json` (the same flag the interactive trust dialog writes) right before
-  `HandleRemoteStart` launches the terminal — for the directory the user explicitly opened in
+  the remote session is launched — for the directory the user explicitly opened in
   VS. The project key is the working directory with **forward slashes** (e.g. `C:/Users/Jan/Repo`,
   trailing separators trimmed); an existing entry in any slash/case variant is reused (no duplicate
   key) and left byte-identical when already trusted. Read-modify-write is atomic (temp + replace,
@@ -2104,7 +2357,9 @@ the VS Code extension behave: `docs/git-checkpoints-plan.md`.
 - **Two model-facing MCP tools on the existing in-process server `vsbridge`** (`Core/DisplayTools`, listed by
   `McpPermissionBridge.BuildToolsListResult` after `permission_prompt`). Not a skill: an MCP tool is available
   in every chat of the extension automatically, with no file in the user's config. Input `{path, caption?}`;
-  `path` must be absolute (drive or UNC — the server does not know the CLI's cwd).
+  `path` must be absolute (the server does not know the CLI's cwd). **UNC and device paths are refused (2026-12-22,
+  `NetworkPaths`)** unless they are on the share the workspace itself is on: the tools are pre-allowed, and merely looking
+  a `\\server\share` path up makes Windows send the user's credentials (NTLM hash) to that server.
   - `tools/call` is now routed by `params.name`: `show_path`/`show_image` → `DisplayTools.Handle` (validates
     and answers with a plain text block; `isError` for a missing path, a relative path, a non-image or an
     image over 16 MB — the model sees why and can react). Everything else stays the permission prompt.
@@ -2256,6 +2511,22 @@ the VS Code extension behave: `docs/git-checkpoints-plan.md`.
 - **Boundary:** Read-only commands don't prompt anyway (CLI classifier) — patterns only apply
   to calls that would otherwise trigger the card.
 
+- **Approval is strict, suggestions stay lenient (2026-12-22).** The lenient splitter also decided the approval, so
+  `npm test` covered `npm test; $x = Remove-Item …` and `npm *` covered `npm test&rm …` or `npm run a $(rm …)`.
+  `IsCommandCovered(command, patterns, toolName)` now reads the command as the tool's shell does (`StrictReader`) and
+  fails closed: substitutions, parentheses, script blocks, file redirections, heredocs, unbalanced quotes and commands
+  hidden in assignments or env prefixes always show the card. Text may only be dropped (comments, plain assignments) when the shell
+  certainly ignores it too. `2>&1`, `>/dev/null` and `2>$null` are ignored for matching. `*` alone still approves
+  everything; a pattern without `*` that is the whole command, too. For a command the reader cannot take apart
+  (`CanBeCovered` false) "Always" suggests exactly its text (no button if that contains a `*`). When extending the
+  reader, compare it with PowerShell's `Parser.ParseInput` on random input.
+- **Warning for patterns that approve any code (2026-12-22, `Core/AutoApproveRisk`).** `bash -c *`, `python *`, `npx *`,
+  `*` … are named where patterns are created: in the "Always" popover (web→host `patterns.check { patterns }` / host→web
+  `patterns.checked { warnings: [{pattern, text}] }`, on opening and while typing) and below the list in the settings
+  window. It only warns, never blocks, and existing patterns keep working. Known shells and interpreters only — `git *`
+  or `npm *` can start other programs as well and are deliberately not flagged (a warning on every pattern is read by
+  nobody). "Always" itself used to suggest `python -c *` for `python -c "…"`; it now offers that command as it is.
+
 ## "Auto-accept commands" toggle (2026-06-10)
 - **What:** A toggle in the Model·Mode popover **below** the permission selection. If it is on, in
   the **`acceptEdits`** mode additionally **all** non-question tools prompted by the hook (Bash/PowerShell/
@@ -2373,7 +2644,9 @@ is a **preview before the allow** — the CLI writes only on "Accept" (possibly 
     **not** persisted (only explicit user decisions).
   - The diff shows **old + new line numbers** (gutter, width adjusted to the largest number) —
     **file-relative**: the host determines the real start line of `old_string` via `FileStartLine`
-    (Write = 1) → `diff.startLine`; `buildDiff` numbers from there.
+    (Write = 1) → `diff.startLine`; `buildDiff` numbers from there. Line endings are ignored (2026-12-22): Claude writes
+    `\n`, so a Write to a CRLF file showed every line as changed. Unchanged stretches are folded to 3 lines of context
+    (click to unfold).
   - `app.js`/`app.css` (`permLabel`/`permStatusClass`/`setPermCardState`/`applyPermissionResult`/
     `buildDiff`), `WebViewBridge` (`RecordPermissionMessage`/`UpgradePermissionResult`).
   - **Read-only commands don't
@@ -2400,6 +2673,9 @@ is a **preview before the allow** — the CLI writes only on "Accept" (possibly 
     recorded card is parked in `_earlyToolResults` and applied by `RecordPermissionMessage` (covers
     the chat-decision paths, which complete the hook before recording); (3) on `ready`/`error` the
     UI drops any leftover `.perm-spinner` (`finalizeRunningToolCards`).
+- **Parallel prompts, leftovers (fix 2026-12-22):** "Always" still posted `working` directly, and so did API retries and
+  "compacting" — each expired the other open cards while the CLI kept waiting for them. All go through
+  `PostStatusAfterDecision` / are held back while a prompt is open.
 - **Parallel prompts (fix 2026-06-10):** Claude can call several tools at the same time
   (parallel tool use) → several open cards (Permission + Permission, or Permission +
   AskUserQuestion) at the same time. Bug: When **one** was answered, the other jumped to
@@ -2527,11 +2803,11 @@ card** ("Accept all" / "Open in editor" / "Reject all") instead of the inline di
   green-card path is suppressed for reviewable edits when `EditsRouteThroughHook` (else duplicate cards).
   `LaunchedPermissionMode` stays the user selection (`acceptEdits`) so "Auto-accept commands" is unchanged.
   Guards: Edit/MultiEdit baseline must still contain the first `old_string` (else the write landed → skip);
-  a failed/empty read on an existing file → **skip** (never a revert target); a non-existent path → baseline
-  `""` (a file created this turn, `isNew`). `NotebookEdit` isn't modelled by `EditReviewSession` → applied but
+  a failed read on an existing file → **skip** (never a revert target); a non-existent path → baseline
+  `TurnFileContent.Missing` (a file created this turn). `NotebookEdit` isn't modelled by `EditReviewSession` → applied but
   not reviewed.
 - **State (all under `_turnReviewLock`):** `_turnEditBaselines` (path→pristine), `_turnBaselineSkip`,
-  `_turnReviews` (path→`{Session,Baseline,IsNew,Current}`). Carried over at **next-turn start** (`RunPrompt`,
+  `_turnReviews` (path→`{Session,Baseline,Current}`). Carried over at **next-turn start** (`RunPrompt`,
   see "No longer a gate" below), reset at `session.new`/`load` + Keep/Discard all — **NOT** `OnTurnCompleted` (it runs *after* `TurnResultEvent` in the same
   turn and would wipe the just-built list).
 - **The options are the single source of truth for the popover state (fix 2026-09-10).** The WebUI renders
@@ -2556,7 +2832,20 @@ card** ("Accept all" / "Open in editor" / "Reject all") instead of the inline di
   **outside** `_turnReviewLock` (`PostSystemNote` takes the history lock — do not nest the two).
 - **Reuses `EditReviewSession`** by modelling each file as a **Write** (`old`=baseline, `content`=current disk);
   `BuildUpdatedInput` reconstructs (accept→disk line, reject→baseline line; all-rejected→null ⇒ host writes the
-  baseline back, or deletes the file if `isNew`).
+  original back, or deletes the file if Claude created it).
+- **Exact write-back (2026-12-22, `Core/EditReview/TurnFileContent` + `TurnFileRevert`).** Baselines used to be
+  `ReadAllText` strings written back with `WriteAllText`: Discard all dropped UTF-8 BOMs, turned UTF-16 into UTF-8 and
+  replaced umlauts in ANSI files; an existing **empty** file counted as "created by Claude" and was deleted; a failed
+  write was swallowed and the file left the list. Now a baseline keeps the **original bytes**, its encoding and whether
+  the file existed. A full revert writes those bytes; a partial one uses the original encoding (the current one only
+  if the text cannot be expressed in it). Before writing, the file on disk must be exactly what the review was built
+  from — edited since ⇒ nothing is written, the review is rebuilt from the current content and the user decides again
+  (`RefreshTurnReviewIfChanged`, also on opening a review). Files that could not be written stay in the list, with the
+  reason in a banner.
+- **The editor buffer must show the reviewed text (2026-12-22, `EditReviewController.ShowsReviewedText`).** A clean
+  buffer that has not picked up Claude's write yet is reloaded before the read-only lock (which would block VS's own
+  reload); one with unsaved changes gets no review (auto-attach skips it, the chip click says why) — Finish used to
+  replace the whole buffer and save, losing those edits.
 - **Applied-mode rendering (NOT a buffer swap).** The edit is already on disk, so the buffer **keeps the new
   content** and the adorner renders in **applied mode** (`SetReview(..., applied:true)`): the added lines are
   highlighted **green in place** (real buffer lines) and the removed old lines are shown as **red ghost text**
@@ -2575,17 +2864,17 @@ card** ("Accept all" / "Open in editor" / "Reject all") instead of the inline di
   new-coordinate anchoring **is** unit-tested. Save may renormalize EOLs on files with unusual line endings.
 - **No longer a gate — the review keeps collecting (2026-10-28, user request).** Until then
   `HandlePromptSend` refused a prompt while `_turnReviews` was non-empty ("Review N changed files before
-  continuing"). Now the next prompt runs and `CarryTurnReviewIntoNextTurn` (instead of
-  `ResetTurnReviewState`) keeps the **baselines of the still-pending files** — so a file edited again is still
+  continuing"). Now the next prompt runs and `TurnReviews.BeginTurn` (instead of
+  clearing everything) keeps the **baselines of the still-pending files** — so a file edited again is still
   compared against its content before Claude **first** touched it — drops the other baselines (decided, or
-  edited back to identical; they get a fresh first-touch baseline), clears `_turnBaselineSkip`, and closes open
+  edited back to identical; they get a fresh first-touch baseline), clears the skipped files, and closes open
   in-editor reviews (they make the buffer read-only and Claude may edit those files now). At turn end
-  `BuildAndPostTurnReviewList` rebuilds the cumulative list; a pending file whose disk content is unchanged
+  `TurnReviews.BuildAndPost` rebuilds the cumulative list; a pending file whose disk content is unchanged
   since its last build (`TurnReview.Current`) **keeps its review object**, decisions included; a carried list
-  that ends up empty is cleared (`editReview.turnListClear`). `FinalizeTurnFileReview` drops the file's
+  that ends up empty is cleared (`editReview.turnListClear`). `Commit` drops the file's
   baseline too (a later edit — e.g. a background task's follow-up turn — starts fresh). A follow-up turn
   also closes open in-editor reviews. **While a turn runs** the review actions (open/finish/keep/discard)
-  are refused host-side (`TurnReviewActionBlocked`, note) and greyed out in the WebUI (`.turn-review.locked`).
+  are refused host-side (`ActionBlocked`, note) and greyed out in the WebUI (`.turn-review.locked`).
   Still blocked by a pending review: new chat / session switch / remote control (they would drop it). UI
   title now "N changed files to review" (tooltip explains the accumulation). On WebView reload the list is
   re-posted from `SendInitialSession` (`RepostTurnReviewList`). `turn.stop` also builds the list (a cancelled
@@ -2599,7 +2888,7 @@ card** ("Accept all" / "Open in editor" / "Reject all") instead of the inline di
   `HandleFinishTurnFile`/`FinalizeTurnFileReview`, guarded by `Session.AllDecided`). The toolbar also has a
   **Reset** (`EditReviewSession.ResetDecisions`). Every decide/reset fires `onStateChanged` → `PostTurnFileState`
   → the chip's Finish button enables/disables. Finish when the tab is closed writes the reconstruction straight
-  to disk (`FinalizeTurnFileReview` falls back to `RevertOnDisk` when `!IsReviewing`). Proposal-mode
+  to disk (`TryWriteBackTurnReview` → `TurnFileRevert.Apply` when `!IsReviewing`). Proposal-mode
   (Ask-permission) reviews still auto-resolve on the last decision (`!_applied` branch in `Decide`).
   **Keep all** clears the list with no disk change; **Discard all** reverts every file to its baseline (deletes
   files created this turn) — open reviews go through `EditReviewController.CommitPath`, the rest via direct disk IO.
@@ -2610,6 +2899,10 @@ card** ("Accept all" / "Open in editor" / "Reject all") instead of the inline di
   `CancelPathCore`) so the chip can reopen the file (previously the stale `_turnViews` entry made `OpenForPath`
   no-op). (3) The editor tab caption gains a **"+N -M"** suffix while under review (`VSFPROPID_EditorCaption`,
   set in `AttachReview`, restored in Commit/Cancel). **⚠ Needs manual VS verification** (caption rendering).
+
+### Lines deleted at the end of a file (fix 2026-12-22)
+- Turn review: when the last lines of a file **without** a final line break were deleted, the hunk was anchored to a line that
+  no longer exists — no buttons, and "Finish" stayed disabled forever. `ReviewHunk.IsPastEnd` puts it below the last line.
 
 ## "Open in Visual Studio" button on file cards (2026-07-09)
 - File-based tool cards (Read/Edit/Write/MultiEdit/Notebook*) and permission cards now render a small
@@ -2680,6 +2973,9 @@ card** ("Accept all" / "Open in editor" / "Reject all") instead of the inline di
   `HandleOpenFile` a directory. `File.Exists` is false for a dir, which previously produced a spurious
   "File not found" error. `HandleOpenFile` now checks `Directory.Exists` first and reveals the folder in
   Windows Explorer (`Process.Start` with `UseShellExecute`) instead of trying to open it as a document.
+
+- **Scripts never run (2026-12-22):** `Decide` itself never returns `DefaultProgram` for anything in `ScriptExtensions` or
+  `RunnableExtensions` (a test covers every entry). `.pyw`/`.pyz` used to be started by "Open" on a `show_path` card.
 
 ## Notification stack — incidental errors as banners (2026-07-15)
 - **Two distinct error surfaces now.** Genuine turn/streaming failures (host `PostError`, paired with
@@ -3004,20 +3300,23 @@ then spike 0-B, then phases 2/3 with intermediate verification.
   Note Light theme: the logo body is light — on white the dark outlines carry the
   contrast; if too pale, a light variant later.
 
+## Settings and several VS windows (2026-12-22)
+Every VS instance keeps its own `AstrogatorOptions` copy. `AstrogatorSettingsStore.Write` used to save all of it, so any
+change in one window took back what another had changed. It now writes only the values that differ from what this
+instance last read or wrote (`_known`, `Changes`); the lists (patterns, fonts, extensions) are merged: stored list + added
+here − removed here. `_known` stays this window's own view, not the merged one — otherwise the next save would take the
+other window's entries for removed. Same value changed in both = last writer wins. Other windows' changes are taken over when the
+settings window opens (`ReloadOptions`) and, for the auto-approve patterns, before every turn, so a removed pattern stops
+working everywhere. Unused font files are only deleted if no window lists them (`FontsInUse`). The merge is unit-tested
+(`SettingsMergeTests`); that VS shows one instance's writes to another one right away is assumed, not verified.
+
 ## Miscellaneous
 - **Session history: persisted** as JSON per workspace under
   `%LocalAppData%\CodeAstrogator\history\<sha1(solution-dir)>.json` — loaded when opening
   the tool window, saved after each turn / session change / on close.
-  Caps: 50 sessions, 400 messages per session. CLI sessions remain resumable via `--resume` also
-  across VS restarts (the CLI keeps the conversations itself).
+  400 messages per session; no cap on the number of chats since 2.0.0 (old ones are in the archive, one file each). CLI sessions remain
+  resumable via `--resume` also across VS restarts (the CLI keeps the conversations itself).
   Note: two parallel VS instances on the same solution → last writer wins.
-  - **"Too many sessions" — bounded by design (reviewed 2026-06-17):** `Save()` writes only the
-    **50 most recent** sessions (orders by `UpdatedAtUtc` desc, breaks at the cap → oldest dropped)
-    and at most **400 messages** each; tool outputs are already truncated (~10k chars) by the parser.
-    `SaveHistory` runs on a **background thread** (`TaskScheduler.Default`) → no UI jank even on a large
-    file. In-memory `_sessions` can transiently exceed 50 within one long VS session (ArchiveCurrent/
-    Load/Import don't cap) but Save trims it and a restart reloads ≤50 → no unbounded growth. Manual
-    pruning via the new per-row delete (see `session.delete`).
 - Browser test of the UI: open `WebUI/index.html` directly (mock adapter active, simulates a
   complete turn incl. tool card and permission/diff card).
 - Build: VS-2026-MSBuild (`…\18\Community\MSBuild\Current\Bin\MSBuild.exe`),

@@ -33,7 +33,7 @@ namespace CodeAstrogator.Bridge
     /// </summary>
     internal sealed partial class WebViewBridge : IDisposable
     {
-        private readonly CoreWebView2 _webView;
+        private CoreWebView2 _webView; // replaced after a browser-process crash (AttachWebView)
         private readonly CodeAstrogatorPackage _package;
         private readonly SessionHistoryStore _history;
         // The chat tabs (strip order) and the one on screen. Shared things that concern "the chat" (a system note
@@ -42,8 +42,8 @@ namespace CodeAstrogator.Bridge
         private ChatSession _active = null!;
         private ChatSession _chat => _active;
         private int _nextTabNumber = 1;       // tab ids t1, t2, … (never reused within a window)
-        internal const int MaxTabs = 3;
-        private bool _openTabsRestored;       // the store's saved tabs were restored (once per store / workspace)
+        private bool _openTabsRestored;       // the store's saved strip was restored (once per store / workspace)
+        private readonly SharedRemoteControlCli _remoteCli = new SharedRemoteControlCli();
         private UsageSnapshot? _lastUsage;    // session/weekly plan utilization (from `claude -p /usage`)
         private string? _planLabel;           // "Team Plan" etc. from ~/.claude.json
         private System.Threading.Timer? _usageTimer; // periodic refresh of the usage meters
@@ -69,14 +69,6 @@ namespace CodeAstrogator.Bridge
             public JObject? Message; // null for slash-command turns (no user bubble → no rewind button)
         }
 
-        private sealed class TurnReview
-        {
-            public EditReviewSession Session = null!;
-            public string Baseline = "";  // content before Claude first touched it (revert target)
-            public bool IsNew;            // baseline was empty → file created by Claude
-            public string Current = "";   // disk content the review was built from — unchanged ⇒ reuse it
-        }
-
         private bool _disposed;
         private bool _uiReady; // the WebUI sent "ready" → safe to Post (else messages are dropped)
         private readonly System.Collections.Generic.List<JObject> _queuedUiMessages
@@ -91,6 +83,7 @@ namespace CodeAstrogator.Bridge
             public string ToolName = "";
             public JObject Input = new JObject();
             public JObject? Diff;
+            public JObject? Card; // the posted request, for a page that was reloaded meanwhile (UI thread)
             public EditReviewSession? Review; // set when this edit is reviewed in the editor (opt-in)
         }
 
@@ -111,13 +104,12 @@ namespace CodeAstrogator.Bridge
             _editReview = new EditReviewController(_package,
                 requestId => _tabs.FirstOrDefault(tab => tab.HasPendingRequest(requestId))?.FinalizeEditReview(requestId));
             _history = SessionHistoryStore.LoadFrom(
-                SessionHistoryStore.GetHistoryPath(package.GetSolutionDirectory()),
-                package.GetOptions().HistoryRetentionDays);
+                SessionHistoryStore.GetHistoryPath(package.GetSolutionDirectory()));
 
             _activeDocs = new ActiveDocumentTracker(package);
             _activeDocs.ActiveDocumentChanged += OnActiveDocumentChanged;
 
-            _active = AddTab(mayRestoreLast: true);
+            _active = AddTab();
 
             // The history belongs to the open solution/folder. After a VS restart the tool window is often created
             // before the solution has finished loading (→ "global" history) — follow the workspace when it opens or
@@ -147,6 +139,10 @@ namespace CodeAstrogator.Bridge
             if (_disposed)
                 return;
             RefreshUsage();
+#pragma warning disable VSTHRD010 // any thread
+            if (DateTime.UtcNow - _chatsTidiedUtc > TimeSpan.FromDays(1)) // VS stays open for days
+                TidyUpChats(force: true);
+#pragma warning restore VSTHRD010
         }
 
         public void Dispose()
@@ -165,7 +161,8 @@ namespace CodeAstrogator.Bridge
             Microsoft.VisualStudio.Shell.Events.SolutionEvents.OnAfterCloseSolution -= OnWorkspaceOpenedOrClosed;
             Microsoft.VisualStudio.Shell.Events.SolutionEvents.OnAfterOpenFolder -= OnWorkspaceOpenedOrClosed;
             Microsoft.VisualStudio.Shell.Events.SolutionEvents.OnAfterCloseFolder -= OnWorkspaceOpenedOrClosed;
-            _webView.WebMessageReceived -= OnWebMessageReceived;
+            try { _webView.WebMessageReceived -= OnWebMessageReceived; }
+            catch { /* its browser process is gone — nothing to detach from */ }
             foreach (var tab in _tabs)
                 tab.Dispose();     // stops its turn, denies open prompts, ends its MCP listener
             _editReview.Dispose(); // remove any open edit-review adornments
@@ -177,43 +174,48 @@ namespace CodeAstrogator.Bridge
             }
         }
 
+        /// <summary>The page is served from this virtual host (see ClaudeChatWindowControl). Messages from any other
+        /// origin are ignored: they could start turns, switch to bypass mode or read files.</summary>
+        internal const string PageOrigin = "https://codeastrogator.local/";
+
+        internal static bool IsOwnPage(string? uri) =>
+            uri != null && uri.StartsWith(PageOrigin, StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>The browser process died and the control got a new WebView2: sessions, turns and tabs live here, so
+        /// only the connection moves — the new page's <c>ready</c> gets everything re-sent. UI thread.</summary>
+        internal void AttachWebView(CoreWebView2 webView)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            if (_disposed)
+                return;
+            _webView = webView;
+            _uiReady = false;
+            _webView.WebMessageReceived += OnWebMessageReceived;
+        }
+
+        /// <summary>The page is gone (renderer crash, reload): hold messages back until it says <c>ready</c> again.</summary>
+        internal void OnPageLost() => _uiReady = false;
+
         private void OnWebMessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs e)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
+            if (!IsOwnPage(e.Source))
+                return;
 
             JObject msg;
             try
             {
-                msg = JObject.Parse(e.WebMessageAsJson);
+                msg = NdjsonParser.ParseJson(e.WebMessageAsJson); // keeps date strings (an edited tool input goes back to the CLI)
             }
             catch
             {
                 return;
             }
 
-            // One chat, one tab: a chat from the history that is already open in another tab is not loaded a second
-            // time (two CLI processes must never --resume the same session) — that tab is selected instead. A delete
-            // goes to the tab that holds the chat (it refuses while its turn runs, else starts a fresh chat).
-            var type = msg.Value<string>("type");
-            if (type == "session.load" || type == "session.delete")
-            {
-                var owner = TabShowing(msg.Value<string>("sessionId"));
-                if (owner != null && owner != TabFor(msg))
-                {
-                    if (type == "session.delete")
-                    {
-                        owner.HandleMessage(msg);
-                        return;
-                    }
-                    _active = owner;
-                    PostTabsState();
-                    owner.SendActiveFile();
-                    return;
-                }
-            }
-
             // Session messages go to their tab (`tab`, else the active one); the rest is shared.
             if (TabFor(msg).HandleMessage(msg))
+                return;
+            if (HandleChatMessage(msg)) // the strip, the history and the archive
                 return;
 
             switch (msg.Value<string>("type"))
@@ -224,10 +226,10 @@ namespace CodeAstrogator.Bridge
                     SendFontState();
                     SendAppearanceState();
                     _auth.SendState();   // quick account state; `claude auth status` follows
-                    RestoreOpenTabs();   // the chats that were open in tabs last time (once)
-                    PostTabsState();     // the strip first: the page creates the tabs the messages below go to
                     foreach (var tab in _tabs)
-                        tab.SendInitialSession(); // a WebView reload re-renders every tab
+                        tab.HasDraft = false; // a reloaded page has lost what was typed
+                    RestoreOpenTabs();   // the chats that were in the strip last time (once)
+                    ShowWholeStrip();
                     SendSlashCommands(); // re-send the CLI-reported list after a WebView reload
                     SendModelCatalog();  // which models the installed CLI accepts (async probe)
                     SendUpdateState();   // staged update → banner; just-applied update → note
@@ -236,55 +238,28 @@ namespace CodeAstrogator.Bridge
                         tab.RepostBackgroundTasks(); // WebView reloaded while background tasks run
                     RunAutoUpdateCheck(force: false);
                     _chat.SendActiveFile();
+                    PostHistoryLoadProblem();
                     if (_package.SettingsLoadError != null)
                         _chat.PostSystemNote("⚠ Settings could not be read — using defaults. " + _package.SettingsLoadError);
                     foreach (var tab in _tabs)
-                        tab.ResumeRemoteOnReady(); // re-announce a running remote session, or adopt one from before a restart
+                        tab.Remote.ResumeOnReady(); // re-announce a running remote session, or adopt one from before a restart
                     RefreshUsage();
+                    TidyUpChats(force: true);
                     FlushQueuedUiMessages(); // deliver actions queued before the UI was ready
                     break;
-                case "tab.new":
-                    HandleTabNew();
-                    break;
-                case "tab.select":
-                    HandleTabSelect(msg.Value<string>("id"));
-                    break;
-                case "tab.close":
-                    HandleTabClose(msg.Value<string>("id"));
-                    break;
-                case "session.listRequest":
-                    JArray sessions;
-                    lock (_history)
-                        sessions = _history.ToSessionList();
-                    Post(new JObject { ["type"] = "session.list", ["sessions"] = sessions });
-                    break;
-                // Model · effort · permission mode · Ultracode are global, persisted options (sticky across new chats
-                // + VS restarts); every tab mirrors them (and re-mirrors before each turn).
-                case "model.set":
-                    _package.GetOptions().DefaultModel = msg.Value<string>("model") ?? "";
-                    _package.SaveOptions();
-                    SyncAllTabsFromOptions();
-                    break;
-                case "effort.set":
-                    var effort = msg.Value<string>("effort") ?? "medium";
-                    // CLI 2.1.x accepts exactly these; ignore anything else.
-                    if (effort is "low" or "medium" or "high" or "xhigh" or "max")
+                case "patterns.check": // the "Always" popover: which patterns approve far more than they look like?
+                    Post(new JObject
                     {
-                        _package.GetOptions().DefaultEffortString = effort;
-                        _package.SaveOptions();
-                        SyncAllTabsFromOptions();
-                    }
+                        ["type"] = "patterns.checked",
+                        ["warnings"] = new JArray((msg["patterns"] as JArray ?? new JArray())
+                            .Select(p => p.Type == JTokenType.String ? p.Value<string>() ?? "" : "")
+                            .Select(p => new { Pattern = p, Text = AutoApproveRisk.Warn(p) })
+                            .Where(w => w.Text != null)
+                            .Select(w => new JObject { ["pattern"] = w.Pattern, ["text"] = w.Text })),
+                    });
                     break;
-                case "ultracode.set":
-                    _package.GetOptions().UltracodeEnabled = msg.Value<bool?>("enabled") ?? false;
-                    _package.SaveOptions();
-                    SyncAllTabsFromOptions();
-                    break;
-                case "permission.set":
-                    _package.GetOptions().PermissionModeString = msg.Value<string>("mode") ?? "ask";
-                    _package.SaveOptions();
-                    SyncAllTabsFromOptions();
-                    break;
+                // Model, effort, Ultracode and permission mode belong to their tab (ChatSession.HandleModeChange);
+                // the toggles below are options shared by every tab.
                 case "autoAcceptCommands.set":
                     _package.GetOptions().AutoAcceptCommands = msg.Value<bool?>("enabled") ?? false;
                     _package.SaveOptions();
@@ -370,14 +345,17 @@ namespace CodeAstrogator.Bridge
                     // composer gained focus — re-read the current editor selection
                     _chat.SendActiveFile();
                     break;
-                case "files.listRequest":
-                    HandleFilesListRequest();
+                case "files.search":
+                    HandleFilesSearch(msg);
                     break;
                 case "editor.insert":
                     HandleEditorInsert(msg.Value<string>("text") ?? "");
                     break;
+                case "files.resolve":
+                    HandleFilesResolve(msg);
+                    break;
                 case "editor.openFile":
-                    HandleOpenFile(msg.Value<string>("path") ?? "");
+                    HandleOpenFile(msg.Value<string>("path") ?? "", msg.Value<int?>("line") ?? 0, msg.Value<int?>("column") ?? 0);
                     break;
                 case "path.open":
                     HandleOpenPath(msg.Value<string>("path") ?? "", msg.Value<bool?>("reveal") == true);
@@ -401,49 +379,12 @@ namespace CodeAstrogator.Bridge
 
         // ── chat tabs ──────────────────────────────────────────────────────────
 
-        private ChatSession AddTab(bool mayRestoreLast)
+        private ChatSession AddTab()
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-            var tab = new ChatSession(this, "t" + _nextTabNumber++, mayRestoreLast);
+            var tab = new ChatSession(this, "t" + _nextTabNumber++);
             _tabs.Add(tab);
             return tab;
-        }
-
-        /// <summary>
-        /// Brings back the chats that were open in tabs when the workspace's history was last saved (tab order, the
-        /// active one selected) — once per store, and only while the panel is untouched (one empty, idle tab) and
-        /// "Restore last session" is on. Without saved tabs (a file from before tabs) the first tab falls back to
-        /// restoring the most recent chat (ChatSession.SendInitialSession).
-        /// </summary>
-        private void RestoreOpenTabs()
-        {
-            ThreadHelper.ThrowIfNotOnUIThread();
-            if (_openTabsRestored)
-                return;
-            _openTabsRestored = true;
-            if (!_package.GetOptions().RestoreLastSession || _tabs.Count != 1 || _tabs[0].IsBusy)
-                return;
-            IReadOnlyList<string> ids;
-            string? activeId;
-            lock (_history)
-            {
-                if (_tabs[0].Record.Messages.Count > 0)
-                    return;
-                ids = _history.SavedOpenIds;
-                activeId = _history.SavedActiveId;
-            }
-            foreach (var id in ids.Take(MaxTabs))
-            {
-                var first = _tabs.Count == 1 && _tabs[0].Record.Messages.Count == 0;
-                var tab = first ? _tabs[0] : AddTab(mayRestoreLast: false);
-                if (!tab.OpenChat(id) && !first)
-                {
-                    tab.Close(); // unknown (deleted / past the retention window) → no tab for it
-                    _tabs.Remove(tab);
-                }
-            }
-            _active = _tabs.FirstOrDefault(tab => string.Equals(tab.Record.Id, activeId, StringComparison.OrdinalIgnoreCase))
-                ?? _tabs[0];
         }
 
         /// <summary>The tab a web→host message is about (<c>tab</c>), else the active one.</summary>
@@ -454,13 +395,29 @@ namespace CodeAstrogator.Bridge
         }
 
         /// <summary>True when a tab other than <paramref name="asking"/> has <paramref name="path"/> in its pending
-        /// end-of-turn review (one review per file — see ChatSession.BuildAndPostTurnReviewList). Any thread.</summary>
+        /// end-of-turn review (one review per file — see TurnReviews.BuildAndPost). Any thread.</summary>
         internal bool IsInOtherTabsTurnReview(ChatSession asking, string path)
         {
             foreach (var tab in _tabs.ToArray())
-                if (tab != asking && tab.HasTurnReviewFor(path))
+                if (tab != asking && tab.Reviews.Contains(path))
                     return true;
             return false;
+        }
+
+        /// <summary>The CLI sessions the other tabs show or run — they are theirs, whatever happens in
+        /// <paramref name="asking"/>. UI thread.</summary>
+        internal IReadOnlyCollection<string> SessionIdsOfOtherTabs(ChatSession asking)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var tab in _tabs)
+            {
+                if (tab == asking)
+                    continue;
+                foreach (var id in tab.SessionIds)
+                    ids.Add(id);
+            }
+            return ids;
         }
 
         /// <summary>A toast was clicked (thread pool): bring Visual Studio and the chat window up and select the tab the
@@ -478,18 +435,15 @@ namespace CodeAstrogator.Bridge
                 var tab = _tabs.FirstOrDefault(x => x.Id == tabId);
                 if (_disposed || tab == null || tab == _active)
                     return;
-                _active = tab;
-                PostTabsState();
-                tab.SendActiveFile();
+                Select(tab);
             }).Task.Forget();
         }
 
-        /// <summary>Remote Control runs at most once per window: true when another tab has it.</summary>
-        internal bool RemoteRunsInOtherTab(ChatSession asking) =>
-            _tabs.Any(tab => tab != asking && (tab.RemoteSessionActive || tab.RemoteStartPending));
+        /// <summary>Another tab's remote session runs in a console — those are limited to one (see RemoteControl).</summary>
+        internal bool RemoteConsoleInOtherTab(ChatSession asking) =>
+            _tabs.Any(tab => tab != asking && tab.Remote.RunsInConsole);
 
-        /// <summary>The first tab does the window-wide part of adopting remote sessions (importing the ones that ended
-        /// while VS was closed).</summary>
+        /// <summary>The first tab also imports the remote sessions of chats no tab shows (ended while VS was closed).</summary>
         internal bool IsFirstTab(ChatSession tab) => _tabs.Count > 0 && _tabs[0] == tab;
 
         /// <summary>Signing out while a turn or a remote session runs would pull the login from under it.</summary>
@@ -498,7 +452,7 @@ namespace CodeAstrogator.Bridge
             ThreadHelper.ThrowIfNotOnUIThread();
             if (_tabs.Any(tab => tab.IsBusy))
                 return "Stop the running turn first, then sign out.";
-            if (_tabs.Any(tab => tab.RemoteSessionActive))
+            if (_tabs.Any(tab => tab.Remote.IsActive))
                 return "End remote control first, then sign out.";
             return null;
         }
@@ -526,82 +480,6 @@ namespace CodeAstrogator.Bridge
             ThreadHelper.ThrowIfNotOnUIThread();
             foreach (var tab in _tabs)
                 tab.SyncSessionSettingsFromOptions();
-        }
-
-        /// <summary>host→web <c>tabs.state</c>: the tab ids in strip order and the active one. Titles, status markers
-        /// and "unseen" are the page's (it gets every tab's session messages anyway).</summary>
-        private void PostTabsState()
-        {
-            Post(new JObject
-            {
-                ["type"] = "tabs.state",
-                ["tabs"] = new JArray(_tabs.Select(tab => (JToken)new JObject { ["id"] = tab.Id })),
-                ["activeId"] = _active.Id,
-                ["max"] = MaxTabs,
-            });
-        }
-
-        /// <summary>web→host <c>tab.new</c> ("+" in the strip): a new, empty chat tab becomes the active one.</summary>
-        private void HandleTabNew()
-        {
-            ThreadHelper.ThrowIfNotOnUIThread();
-            if (_tabs.Count >= MaxTabs)
-            {
-                PostTabsState(); // the page may have drawn one optimistically
-                return;
-            }
-            _active = AddTab(mayRestoreLast: false);
-            PostTabsState();
-            _active.SendInitialSession();
-            _active.SendActiveFile();
-            SaveHistory();
-        }
-
-        /// <summary>web→host <c>tab.select</c>: the page switched tabs (it shows the new one right away).</summary>
-        private void HandleTabSelect(string? id)
-        {
-            ThreadHelper.ThrowIfNotOnUIThread();
-            var tab = _tabs.FirstOrDefault(x => x.Id == id);
-            if (tab == null || tab == _active)
-                return;
-            _active = tab;
-            _active.SendActiveFile(); // the active-file toggle is per tab
-            SaveHistory();
-        }
-
-        /// <summary>web→host <c>tab.close</c> (✕, confirmed in the page while a turn runs): the tab's turn stops, its
-        /// chat stays in the history. Closing the last tab leaves one empty tab. A tab running Remote Control stays —
-        /// the remote session would have no tab to show it.</summary>
-        private void HandleTabClose(string? id)
-        {
-            ThreadHelper.ThrowIfNotOnUIThread();
-            var tab = _tabs.FirstOrDefault(x => x.Id == id);
-            if (tab == null)
-                return;
-            if (tab.RemoteSessionActive)
-            {
-                PostNotify("End remote control before closing this tab.", "warning", 6000);
-                PostTabsState();
-                return;
-            }
-            var index = _tabs.IndexOf(tab);
-            tab.Close();
-            _tabs.Remove(tab);
-            if (_tabs.Count == 0)
-            {
-                _active = AddTab(mayRestoreLast: false);
-                PostTabsState();
-                _active.SendInitialSession();
-            }
-            else
-            {
-                if (tab == _active)
-                    _active = _tabs[Math.Min(index, _tabs.Count - 1)];
-                PostTabsState();
-            }
-            _active.SendActiveFile();
-            SaveHistory();
-            CheckWorkspaceSwitch(); // a switch may have waited for this tab's turn
         }
 
         private void OnWorkspaceOpenedOrClosed(object sender, EventArgs e)
@@ -634,7 +512,7 @@ namespace CodeAstrogator.Bridge
                 _workspaceSwitchPending = false;
                 return;
             }
-            if (_tabs.Any(tab => tab.IsBusy || tab.RemoteSessionActive))
+            if (_tabs.Any(tab => tab.IsBusy || tab.Remote.IsActive))
             {
                 _workspaceSwitchPending = true; // retried from OnTurnCompleted / the remote end
                 return;
@@ -644,7 +522,7 @@ namespace CodeAstrogator.Bridge
             lock (_history)
             {
                 _history.Save();
-                _history.ReloadFrom(path, _package.GetOptions().HistoryRetentionDays);
+                _history.ReloadFrom(path);
             }
             // The open tabs belonged to the old workspace: all but the first close, the first starts over in the
             // new store (its last chat comes back like on a start). The old CLI sessions (and task processes) end.
@@ -659,12 +537,12 @@ namespace CodeAstrogator.Bridge
             if (!_uiReady)
                 return; // "ready" restores the new workspace's tabs and renders them
             RestoreOpenTabs();
-            PostTabsState();
-            foreach (var tab in _tabs)
-                tab.SendInitialSession();
+            ShowWholeStrip();
+            PostHistoryLoadProblem();
             _chat.SendActiveFile();
             foreach (var tab in _tabs)
-                tab.TryAdoptRemoteSession();
+                tab.Remote.TryAdopt();
+            TidyUpChats(force: true);
             _chat.PostSystemNote(string.IsNullOrEmpty(dir)
                 ? "No solution or folder open — showing the chats that belong to no workspace"
                 : "Showing the chats of " + System.IO.Path.GetFileName(dir!.TrimEnd('\\', '/')));
@@ -716,6 +594,7 @@ namespace CodeAstrogator.Bridge
                 ["bubbleIntensity"] = AstrogatorOptions.NormalizeBubbleIntensity(o.BubbleIntensity),
                 ["colorBlindDiffs"] = o.ColorBlindDiffs,
                 ["showTimestamps"] = o.ShowMessageTimestamps,
+                ["showStage"] = o.ShowRocketStage,
             });
         }
 
@@ -729,8 +608,8 @@ namespace CodeAstrogator.Bridge
             var custom = (options.CustomFonts ?? new System.Collections.Generic.List<string>())
                 .Where(CustomFontStore.Exists).ToList();
             // not during a live change of the settings window: it can still be cancelled (and the font back)
-            if (!_package.OptionsPreview)
-                CustomFontStore.DeleteUnused(custom);
+            if (!_package.OptionsPreview && _package.FontsInUse() is { } inUse) // also what another VS window added
+                CustomFontStore.DeleteUnused(inUse);
             var chat = AstrogatorOptions.NormalizeFont(options.ChatFont, custom);
             var code = AstrogatorOptions.NormalizeFont(options.CodeFont, custom);
 
@@ -828,7 +707,9 @@ namespace CodeAstrogator.Bridge
                 "**Code Astrogator — Help**\n\n" +
                 "- **Enter** sends, **Shift+Enter** inserts a newline.\n" +
                 "- **@** mentions workspace files and folders; the **+** menu attaches files; **Ctrl+V** pastes copied files/images as attachments.\n" +
-                "- The **Model · Mode** button picks model, effort, permission mode and Ultracode; the gear sets appearance and verbosity.\n" +
+                "- **Ctrl+.** jumps to an open approval or question. There **A** approves, **R** rejects, **W** rejects with a reason, **Esc** goes back to the prompt.\n" +
+                "- **Ctrl+Page Up/Down** and **Alt+1 … 3** switch between chat tabs.\n" +
+                "- The **Model · Mode** button picks model, effort, permission mode and Ultracode for this tab; the gear sets appearance and verbosity.\n" +
                 "- The **/** menu lists the slash commands the CLI supports in this panel (reported by the CLI itself).\n" +
                 "- Interactive-only commands (`/remote-control`, `/config`, `/login`, …) need a terminal: run " + resumeHint + " and use them there.";
         }
@@ -859,7 +740,7 @@ namespace CodeAstrogator.Bridge
         public void AddFileAttachments(System.Collections.Generic.IEnumerable<string> paths)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-            if (_chat.RemoteSessionActive)
+            if (_chat.Remote.IsActive)
                 return; // composer (and attachments) are locked during remote control
 
             var attachments = new JArray();
@@ -898,7 +779,7 @@ namespace CodeAstrogator.Bridge
         public void AddSelectionToPrompt(string? path, int startLine, int endLine)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-            if (_chat.RemoteSessionActive)
+            if (_chat.Remote.IsActive)
                 return; // composer (and attachments) are locked during remote control
 
             var name = string.IsNullOrEmpty(path) ? "selection" : System.IO.Path.GetFileName(path);
@@ -1138,32 +1019,76 @@ namespace CodeAstrogator.Bridge
             });
         }
 
-        private DateTime _filesListFetchedUtc;
-        private JArray? _filesListCache;
+        // The workspace's files, for the @-mention search and for a bare "Foo.cs" in an answer. Background threads only.
+        private readonly WorkspaceFileIndex _workspaceFiles = new WorkspaceFileIndex();
+        // guards the resolver, which is replaced as a whole
+        private readonly SemaphoreSlim _fileIndexGate = new SemaphoreSlim(1, 1);
+        private FileReferenceResolver? _fileIndex;
+        private string? _fileIndexRoot;
+        private DateTime _fileIndexUtc;
 
-        /// <summary>Workspace file list for the @-mention autocomplete (30 s cache).</summary>
-        private void HandleFilesListRequest()
+        /// <summary>web→host files.resolve { id, refs[], refresh }: which of the paths named in an answer exist. Only
+        /// those become links (files.resolved { id, hits: { ref: { path, line, column, isDir } } }).</summary>
+        private void HandleFilesResolve(JObject msg)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-
-            if (_filesListCache != null && (DateTime.UtcNow - _filesListFetchedUtc).TotalSeconds < 30)
-            {
-                Post(new JObject { ["type"] = "files.list", ["files"] = _filesListCache.DeepClone() });
+            var root = _package.GetSolutionDirectory();
+            var refs = (msg["refs"] as JArray ?? new JArray()).Select(r => r.Type == JTokenType.String ? (string)r! : "")
+                .Where(r => r.Length > 0).Distinct().Take(500).ToList();
+            if (string.IsNullOrEmpty(root) || refs.Count == 0)
                 return;
-            }
+            var id = msg["id"];
+            var maxAge = TimeSpan.FromSeconds(msg.Value<bool?>("refresh") == true ? 3 : 60);
+            _package.JoinableTaskFactory.RunAsync(async () =>
+            {
+                await TaskScheduler.Default;
+                var hits = new JObject();
+                await _fileIndexGate.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    if (_fileIndex == null || _fileIndexRoot != root || DateTime.UtcNow - _fileIndexUtc > maxAge)
+                    {
+                        _fileIndex = new FileReferenceResolver(root!, () => _workspaceFiles.Get(root!, maxAge, allowStale: false));
+                        _fileIndexRoot = root;
+                        _fileIndexUtc = DateTime.UtcNow;
+                    }
+                    foreach (var reference in refs)
+                    {
+                        var hit = _fileIndex.Resolve(reference);
+                        if (hit != null)
+                            hits[reference] = new JObject
+                            {
+                                ["path"] = hit.Path, ["line"] = hit.Line, ["column"] = hit.Column, ["isDir"] = hit.IsDir,
+                            };
+                    }
+                }
+                finally
+                {
+                    _fileIndexGate.Release();
+                }
+                Post(new JObject { ["type"] = "files.resolved", ["id"] = id, ["hits"] = hits });
+            }).Task.Forget();
+        }
 
+        /// <summary>web→host files.search { id, query }: what the @-mention list shows for the text typed so far
+        /// (files.matches). Searches the whole workspace; the page used to filter its first 2000 entries.</summary>
+        private void HandleFilesSearch(JObject msg)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            var id = msg["id"];
+            var query = msg.Value<string>("query") ?? "";
             var root = _package.GetSolutionDirectory();
             _package.JoinableTaskFactory.RunAsync(async () =>
             {
                 await TaskScheduler.Default;
-                var arr = new JArray();
-                foreach (var entry in WorkspaceFileLister.List(root))
+                var files = new JArray();
+                if (!string.IsNullOrEmpty(root))
                 {
-                    arr.Add(new JObject { ["path"] = entry.Path, ["isDir"] = entry.IsDir });
+                    var entries = _workspaceFiles.Get(root!, TimeSpan.FromSeconds(10), allowStale: true);
+                    foreach (var entry in WorkspaceFileSearch.Find(entries, query, 30))
+                        files.Add(new JObject { ["path"] = entry.Path, ["isDir"] = entry.IsDir });
                 }
-                _filesListCache = arr;
-                _filesListFetchedUtc = DateTime.UtcNow;
-                Post(new JObject { ["type"] = "files.list", ["files"] = arr.DeepClone() });
+                Post(new JObject { ["type"] = "files.matches", ["id"] = id, ["files"] = files });
             }).Task.Forget();
         }
 
@@ -1184,7 +1109,7 @@ namespace CodeAstrogator.Bridge
 
         /// <summary>web→host editor.openFile: open the file referenced by an Edit/Write/Read card in the
         /// VS text editor (plain open, not the diff review). UI thread.</summary>
-        private void HandleOpenFile(string path)
+        private void HandleOpenFile(string path, int line = 0, int column = 0)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             if (string.IsNullOrWhiteSpace(path))
@@ -1229,6 +1154,8 @@ namespace CodeAstrogator.Bridge
             }
             try
             {
+                if (line > 0 && OpenAtLine(path, line, column))
+                    return;
                 // LOGVIEWID_Primary lets VS pick the appropriate editor for the file type
                 // (text editor for code, notebook editor for .ipynb, …) instead of forcing
                 // the text view onto a file it has a real editor for.
@@ -1330,6 +1257,33 @@ namespace CodeAstrogator.Bridge
                 HandleOpenFile(path);
         }
 
+        /// <summary>Opens a file in the text editor with the caret on a line (a "Foo.cs:42" link). False when VS has
+        /// no text view for it, so the caller opens it the normal way.</summary>
+        private bool OpenAtLine(string path, int line, int column)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            try
+            {
+                VsShellUtilities.OpenDocument(_package, path, VSConstants.LOGVIEWID_TextView,
+                    out _, out _, out IVsWindowFrame frame);
+                var view = frame == null ? null : VsShellUtilities.GetTextView(frame);
+                if (view == null || view.GetBuffer(out var buffer) != VSConstants.S_OK || buffer == null)
+                    return false;
+                frame!.Show();
+                // the file may have changed since the answer was written
+                buffer.GetLineCount(out var lines);
+                var row = Math.Max(0, Math.Min(line, lines) - 1);
+                buffer.GetLengthOfLine(row, out var length);
+                view.SetCaretPos(row, Math.Max(0, Math.Min(column - 1, length)));
+                view.CenterLines(row, 1);
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
         /// <summary>Opens <paramref name="path"/> with its registered default program. False when the
         /// shell refused (no handler), so the caller can fall back to a VS editor.</summary>
         private static bool OpenWithDefaultProgram(string path)
@@ -1371,6 +1325,16 @@ namespace CodeAstrogator.Bridge
                 return null;
             // a smaller total = the CLI started a fresh conversation (stale --resume retried without it)
             return total >= baseline.Value ? total - baseline.Value : total;
+        }
+
+        /// <summary>The workspace's chat history was damaged or locked — say so instead of just showing no chats.</summary>
+        private void PostHistoryLoadProblem()
+        {
+            string? problem;
+            lock (_history)
+                problem = _history.TakeLoadProblem();
+            if (problem != null)
+                PostNotify(problem, "warning");
         }
 
         /// <summary>Persists the history file in the background (best-effort).</summary>
@@ -1488,6 +1452,8 @@ namespace CodeAstrogator.Bridge
                 tab.UpdateToolTimeout(promptTimeoutMs);            // config `timeout` (the value the CLI prefers)
             if (!_package.GetOptions().PromptSuggestions)
                 Post(new JObject { ["type"] = "prompt.suggestion", ["text"] = "" }); // just switched off → drop the shown one
+            if (!_package.OptionsPreview)
+                TidyUpChats(force: true); // the archive or delete period may have changed
         }
 
         /// <summary>Configured prompt timeout (settings, minutes) as milliseconds for the CLI env var.</summary>
@@ -1691,6 +1657,8 @@ namespace CodeAstrogator.Bridge
                     return;
                 var repo = ClaudeModelCatalog.ReadRepoConfig(extensionDir).Repo;
                 var result = await ExtensionUpdater.CheckAndStageAsync(repo, id!, installed!, force).ConfigureAwait(false);
+                if (result.Withdrawn && result.Staged == null)
+                    Post(new JObject { ["type"] = "update.staged", ["version"] = "" }); // take the banner back
                 if (result.Staged != null)
                     PostStagedUpdate(result.Staged, installed!);
                 else if (force && result.Error != null)

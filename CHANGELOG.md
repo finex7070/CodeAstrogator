@@ -4,6 +4,67 @@ All notable changes to Code Astrogator are documented in this file.
 
 ---
 
+## [2.0.0] – 2026-12-22
+
+### Added
+- **Your latest chats are in the header.** Up to 10 chats, as many as fit, instead of three tabs you opened by hand. New chats and chats you open from the history go to the far left; what no longer fits moves to the history. Drag a chat to sort it, or drop it on the history or archive button. A right-click has the same as a menu.
+- **An archive for old chats.** The box next to the gear opens it, with its own search. Chats without activity for 7 days move there by themselves (Advanced options), or you archive them with a button in the history. A click brings a chat back. The archive is shared with Claude Code: what you archive here is hidden in `claude --resume`, and the other way round.
+- **Delete a chat completely.** The archive's delete button removes the chat, its checkpoints and Claude Code's own copy.
+- **Answers are properly formatted.** Headings, nested lists, task lists, quotes and code inside lists are now displayed instead of showing up as raw text.
+- **Files named in an answer are links.** Click `Core/Foo.cs:42` to open the file in the editor at that line. Only files that exist become links.
+- **Reject with a reason.** The speech-bubble button next to "Reject" lets you tell Claude what to do instead.
+- **Undo a rewind.** Until you send the next prompt, "Undo rewind" brings back the files and the conversation. If you have changed files since then, it asks before overwriting them.
+- **Approved commands show what they are doing.** The approval card now shows live output, a stop button and the final output, which also stays in the chat history.
+- **Keyboard shortcuts.** Ctrl+. jumps to an open approval or question, also in another chat. There, A approves, R rejects and W rejects with a reason. Ctrl+Page Up/Down and Alt+1…9 switch chats.
+- **Search in the chat history.** The search box finds chats by title and by what was written in them.
+- **Remote Control in up to three chats at once.** Each chat gets its own QR code, live view and prompts. The Remote Control button moved to the chat itself: hover over the active chat in the header to see it, next to the pencil. While Remote Control is on, it stays visible in the accent color. Claude Code versions before 2.1.29x stay limited to one tab.
+- **Warning for risky auto-approve patterns.** Patterns such as `bash -c *`, `python *` or `*` let any code run without asking. The "Always" popover and the settings window now say so. "Always" no longer suggests such a pattern itself: for `python -c "…"` it offers exactly that command.
+
+### Changed
+- **Model, effort and permission mode belong to the chat.** Changing them no longer affects the other chats, and the chats in the header keep them after a restart. New chats and chats opened from the history or the archive start with your last choice.
+- **`@` searches the whole workspace** instead of only the first 2,000 entries, with the best matches first. Unity's `Library`, `Temp` and `Logs` folders are skipped. The list stays up to date and handles folders and files with spaces in their names.
+- **The rocket has a crew.** It now lives right above the input. While nothing runs it stands there with the Code Astrogator beside it. When you send a prompt he jumps in and takes off, and stars pass by while Claude works. If Claude needs an answer, he looks puzzled. Then they land again. What he says is in a speech bubble, and **Stop** is always in view on the right. You can switch the scene off in Advanced options.
+- **Agents in the background are listed as agents.** They used to appear as "Background task running" next to commands. The agents list now shows them, marked "in background", and each one has a stop button that stops only that agent.
+- **Approval diffs are easier to read.** Long unchanged parts are folded (click to show them), and different line endings no longer mark every line as changed.
+- **Auto-approve is stricter with commands.** A pattern such as `npm test` or `npm *` could also approve something else hidden in the same line. Commands with substitutions (`$(…)`), parentheses, script blocks, output written to files or leading variables (`NODE_ENV=test npm …`) now always ask, even if a pattern matches the rest. For commands that can't be taken apart, "Always" remembers exactly that command.
+- **Slash commands wait for their turn.** A slash command sent while Claude is working used to vanish; it is now queued and runs when Claude is done. `/clear`, `/help`, `/login` and `/logout` still run at once. While Remote Control is active, slash commands are locked and your text stays in the input.
+- **Long chat titles are readable.** Chats use the full width of the header and are only shortened when they don't fit. The settings menu also uses the available height, so it scrolls only when it has to.
+- **The status bar adapts to narrow panels** instead of cutting off the plan label.
+- **Checkpoints cover more of your workspace.** Git repositories inside the solution folder are now included, and a `.gitignore` above the solution folder is respected.
+- **Claude can no longer show files from other network servers.** Merely looking up such a path can send your Windows credentials there. The network share your project is on still works.
+- **How long chats are kept is now Claude Code's own setting.** "Delete chats for good after" in Advanced options changes `cleanupPeriodDays`, which also applies to the terminal and to all your projects. Chats that Claude Code has deleted disappear here, too, because they could not be continued anyway. **If you never changed it, that is 30 days** — until now chats stayed here for up to 90. The old history is kept as a backup for 30 days.
+
+### Fixed
+- **No chat is dropped silently any more.** Only the latest 50 chats of a solution were saved.
+- **Renaming a new chat is saved** also after its first answer.
+- **Ctrl+F no longer traps you.** Clicking elsewhere while the search bar was open could leave the panel unusable until Visual Studio was restarted. The panel now has its own search bar: Enter and Shift+Enter jump between the matches, Esc closes it from anywhere.
+- **Lines deleted at the end of a file can be reviewed.** If the file had no final line break, the buttons to keep or undo the deletion were missing. Undoing a change at the very end also keeps the line endings of the file.
+- **Your prompts keep their line breaks** in the chat.
+- **Claude reliably learns about a rewind.** The note for the next prompt could end up in another chat or get lost when Visual Studio was restarted.
+- **"Discard all" and "Finish" keep your files intact.** Reverting Claude's edits could change a file's encoding, break umlauts, delete a file that had been empty before, or overwrite changes you made in the meantime. The original is now restored exactly, and a file that has changed since is shown for review again instead of being overwritten.
+- **Stop works from the first moment.** Stopping while the checkpoint was still being created said "Turn stopped", but the prompt ran anyway.
+- **Chat history survives a crash.** If Visual Studio was closed while the history was being saved, all chats of the solution could be lost. Files are now replaced safely, and a damaged one is kept as a copy.
+- **"Ask before edits" no longer turns into "auto".** If Claude Code's options could not be read once, Claude could work without asking until Visual Studio was restarted.
+- **Ending Remote Control only brings back its own chat.** Chats in other tabs could be overwritten with it.
+- **"Always" no longer expires other open approval cards** when Claude asks for several things at once.
+- **Rewind is more reliable.** Moved files and files whose upper/lower case changed are restored properly, a leftover lock or a damaged checkpoint index no longer blocks new checkpoints, and switching the scope in the dialog can no longer rewind the wrong list. Files that could not be rewound, or that were left in place, are listed with the reason.
+- **Files that were too big for a checkpoint once are included again** as soon as they fit, or when you raise the size limit. They used to stay out for good, so a rewind did not restore them.
+- **A rewind keeps your line endings.** In projects whose `.gitattributes` convert line endings (`* text=auto`), files could come back with different ones. In such projects the first checkpoint after this update takes longer once.
+- **The sign-in dialog shows its QR code and "Copy link" again.** They were missing with current Claude Code versions.
+- **Remote Control no longer freezes Visual Studio in long chats.** A prompt sent while it is starting goes to the remote session, or runs here if the start fails. If Remote Control can't start, the list of changed files to review is kept.
+- **A withdrawn update is no longer installed,** even if it was already downloaded.
+- **Claude Code installed through npm handles special characters.** A chat title with `&` or `%` could break the command.
+- **Folders with umlauts in their path work fully.** Live command output and the import of Remote Control chats were missing there.
+- **The plugins panel keeps its list and position while it reloads.** Plugins without details can be updated and removed, and Esc in a confirmation closes only that dialog.
+- **Two Visual Studio windows no longer overwrite each other's settings.** Each window saves only what you changed in it, and lists such as the auto-approve patterns are merged. A pattern you remove also stops working in the other window, from its next prompt on.
+- **Approved edits with dates in them no longer fail.** Dates were reformatted on the way back to Claude Code.
+- **Unexpected output from Claude Code can no longer crash Visual Studio.**
+- **The panel recovers when its browser process crashes,** including a running turn and open approval cards. Dropping a web link onto the panel no longer replaces the chat with that page.
+- **Links with underscores work,** and names like `my_var_name` keep their underscores.
+- **The chat keeps following the answer** when the prompt field grows or the window is resized.
+- **"Open" no longer starts `.pyw` and `.pyz` scripts.**
+- **Diffs of very large files are much faster.**
+
 ## [1.4.6] – 2026-12-18
 
 ### Added

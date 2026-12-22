@@ -48,6 +48,19 @@ namespace CodeAstrogator.Tests
         }
 
         [Fact]
+        public void List_SkipsUnitysGeneratedFolders_OnlyInAUnityProject()
+        {
+            Directory.CreateDirectory(Path.Combine(_root, "Library"));
+            Assert.Contains(WorkspaceFileLister.List(_root), e => e.Path == "Library");
+
+            Directory.CreateDirectory(Path.Combine(_root, "Assets"));
+            Directory.CreateDirectory(Path.Combine(_root, "ProjectSettings"));
+            var entries = WorkspaceFileLister.List(_root);
+            Assert.DoesNotContain(entries, e => e.Path == "Library");
+            Assert.Contains(entries, e => e.Path == "Assets");
+        }
+
+        [Fact]
         public void List_ShallowEntriesComeFirst()
         {
             var entries = WorkspaceFileLister.List(_root).ToList();

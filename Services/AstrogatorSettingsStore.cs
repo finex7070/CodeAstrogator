@@ -19,6 +19,9 @@ namespace CodeAstrogator.Services
     {
         private const string Collection = "CodeAstrogator";
         private readonly WritableSettingsStore _store;
+        /// <summary>The values this instance last read or wrote (see <see cref="Write"/>). The defaults until the
+        /// first read, so that a failed one doesn't end in overwriting everything with defaults.</summary>
+        private Dictionary<string, object> _known = ToValues(new AstrogatorOptions());
 
         private AstrogatorSettingsStore(WritableSettingsStore store) => _store = store;
 
@@ -37,7 +40,7 @@ namespace CodeAstrogator.Services
         public AstrogatorOptions Read()
         {
             var d = new AstrogatorOptions(); // property initializers define the defaults
-            return new AstrogatorOptions
+            var options = new AstrogatorOptions
             {
                 ClaudeExecutablePath = GetString(nameof(AstrogatorOptions.ClaudeExecutablePath), d.ClaudeExecutablePath),
                 DefaultModel = GetString(nameof(AstrogatorOptions.DefaultModel), d.DefaultModel),
@@ -51,6 +54,7 @@ namespace CodeAstrogator.Services
                 UserMessageColor = GetString(nameof(AstrogatorOptions.UserMessageColor), d.UserMessageColor),
                 ColorBlindDiffs = GetBool(nameof(AstrogatorOptions.ColorBlindDiffs), d.ColorBlindDiffs),
                 ShowMessageTimestamps = GetBool(nameof(AstrogatorOptions.ShowMessageTimestamps), d.ShowMessageTimestamps),
+                ShowRocketStage = GetBool(nameof(AstrogatorOptions.ShowRocketStage), d.ShowRocketStage),
                 BubbleIntensity = AstrogatorOptions.NormalizeBubbleIntensity(GetString(nameof(AstrogatorOptions.BubbleIntensity), d.BubbleIntensity)),
                 // font ids are validated where they are used (they depend on CustomFonts)
                 ChatFont = GetString(nameof(AstrogatorOptions.ChatFont), d.ChatFont),
@@ -80,8 +84,8 @@ namespace CodeAstrogator.Services
                 VerbosityString = GetString(nameof(AstrogatorOptions.VerbosityString), d.VerbosityString),
                 ReviewEditsInEditor = GetBool(nameof(AstrogatorOptions.ReviewEditsInEditor), d.ReviewEditsInEditor),
                 ReviewEditsAtTurnEnd = GetBool(nameof(AstrogatorOptions.ReviewEditsAtTurnEnd), d.ReviewEditsAtTurnEnd),
-                HistoryRetentionDays = AstrogatorOptions.ClampRetentionDays(
-                    GetInt(nameof(AstrogatorOptions.HistoryRetentionDays), d.HistoryRetentionDays)),
+                ArchiveAfterDays = AstrogatorOptions.ClampRetentionDays(
+                    GetInt(nameof(AstrogatorOptions.ArchiveAfterDays), d.ArchiveAfterDays)),
                 PastedRetentionDays = AstrogatorOptions.ClampRetentionDays(
                     GetInt(nameof(AstrogatorOptions.PastedRetentionDays), d.PastedRetentionDays)),
                 CheckpointsEnabled = GetBool(nameof(AstrogatorOptions.CheckpointsEnabled), d.CheckpointsEnabled),
@@ -92,77 +96,144 @@ namespace CodeAstrogator.Services
                     GetInt(nameof(AstrogatorOptions.CheckpointMaxFileMb), d.CheckpointMaxFileMb)),
                 CheckpointExtensionsAreWhitelist = GetBool(
                     nameof(AstrogatorOptions.CheckpointExtensionsAreWhitelist), d.CheckpointExtensionsAreWhitelist),
-                CheckpointExtensions = _store.PropertyExists(Collection, nameof(AstrogatorOptions.CheckpointExtensions))
-                    ? AstrogatorOptions.UpgradeDefaultExtensions( // an untouched pre-1.0.1 default gains the media types
-                        AstrogatorOptions.NormalizeExtensions(
-                            ParsePatterns(_store.GetString(Collection, nameof(AstrogatorOptions.CheckpointExtensions), ""))),
-                        GetBool(nameof(AstrogatorOptions.CheckpointExtensionsAreWhitelist), d.CheckpointExtensionsAreWhitelist))
-                    : d.CheckpointExtensions,
+                CheckpointExtensions = GetCheckpointExtensions(d),
             };
+            _known = ToValues(options);
+            return options;
         }
 
-        /// <summary>Writes the whole snapshot. Must be called on the UI thread.</summary>
+        /// <summary>
+        /// Saves what changed since this instance last read or wrote the settings — not the whole snapshot: every
+        /// VS window has its own copy, and writing all of it took back whatever another window had changed in the
+        /// meantime. Lists are merged entry by entry. Must be called on the UI thread.
+        /// </summary>
         public void Write(AstrogatorOptions o)
         {
             if (!_store.CollectionExists(Collection))
                 _store.CreateCollection(Collection);
-            _store.SetString(Collection, nameof(AstrogatorOptions.ClaudeExecutablePath), o.ClaudeExecutablePath ?? "");
-            _store.SetString(Collection, nameof(AstrogatorOptions.DefaultModel), o.DefaultModel ?? "");
-            _store.SetString(Collection, nameof(AstrogatorOptions.DefaultEffortString), o.DefaultEffortString ?? "high");
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.UltracodeEnabled), o.UltracodeEnabled);
-            _store.SetString(Collection, nameof(AstrogatorOptions.PermissionModeString), o.PermissionModeString ?? "ask");
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.AutoAcceptCommands), o.AutoAcceptCommands);
-            _store.SetString(Collection, nameof(AstrogatorOptions.AutoApprovePatterns),
-                JsonConvert.SerializeObject(Normalize(o.AutoApprovePatterns)));
-            _store.SetString(Collection, nameof(AstrogatorOptions.AccentColor), o.AccentColor ?? "");
-            _store.SetString(Collection, nameof(AstrogatorOptions.SyntaxTheme), AstrogatorOptions.NormalizeSyntaxTheme(o.SyntaxTheme));
-            _store.SetString(Collection, nameof(AstrogatorOptions.UserMessageColor), o.UserMessageColor ?? "");
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.ColorBlindDiffs), o.ColorBlindDiffs);
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.ShowMessageTimestamps), o.ShowMessageTimestamps);
-            _store.SetString(Collection, nameof(AstrogatorOptions.BubbleIntensity), AstrogatorOptions.NormalizeBubbleIntensity(o.BubbleIntensity));
-            _store.SetString(Collection, nameof(AstrogatorOptions.ChatFont), o.ChatFont ?? AstrogatorOptions.DefaultFont);
-            _store.SetInt32(Collection, nameof(AstrogatorOptions.ChatFontScale), AstrogatorOptions.ClampFontScale(o.ChatFontScale));
-            _store.SetString(Collection, nameof(AstrogatorOptions.CodeFont), o.CodeFont ?? AstrogatorOptions.DefaultFont);
-            _store.SetInt32(Collection, nameof(AstrogatorOptions.CodeFontScale), AstrogatorOptions.ClampFontScale(o.CodeFontScale));
-            _store.SetString(Collection, nameof(AstrogatorOptions.CustomFonts),
-                JsonConvert.SerializeObject(o.CustomFonts ?? new List<string>()));
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.NoticeFetchEnabled), o.NoticeFetchEnabled);
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.NoticeFetchDecided), o.NoticeFetchDecided);
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.ModelCatalogFetchEnabled), o.ModelCatalogFetchEnabled);
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.ModelCatalogFetchDecided), o.ModelCatalogFetchDecided);
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.AutoUpdateEnabled), o.AutoUpdateEnabled);
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.AutoUpdateDecided), o.AutoUpdateDecided);
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.UpdateCheckEnabled), o.UpdateCheckEnabled);
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.UpdateCheckDecided), o.UpdateCheckDecided);
-            _store.SetInt32(Collection, nameof(AstrogatorOptions.PromptTimeoutMinutes),
-                AstrogatorOptions.ClampPromptTimeoutMinutes(o.PromptTimeoutMinutes));
-            _store.SetString(Collection, nameof(AstrogatorOptions.LastSeenVersion), o.LastSeenVersion ?? "");
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.RestoreLastSession), o.RestoreLastSession);
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.PromptSuggestions), o.PromptSuggestions);
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.ToastNotifications), o.ToastNotifications);
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.ToastOnlyWhenInactive), o.ToastOnlyWhenInactive);
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.AutoAddActiveFile), o.AutoAddActiveFile);
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.IncludeSelectedLines), o.IncludeSelectedLines);
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.ActiveFileOnByDefault), o.ActiveFileOnByDefault);
-            _store.SetString(Collection, nameof(AstrogatorOptions.ThemeModeString), o.ThemeModeString ?? "auto");
-            _store.SetString(Collection, nameof(AstrogatorOptions.VerbosityString), o.VerbosityString ?? "normal");
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.ReviewEditsInEditor), o.ReviewEditsInEditor);
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.ReviewEditsAtTurnEnd), o.ReviewEditsAtTurnEnd);
-            _store.SetInt32(Collection, nameof(AstrogatorOptions.HistoryRetentionDays),
-                AstrogatorOptions.ClampRetentionDays(o.HistoryRetentionDays));
-            _store.SetInt32(Collection, nameof(AstrogatorOptions.PastedRetentionDays),
-                AstrogatorOptions.ClampRetentionDays(o.PastedRetentionDays));
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.CheckpointsEnabled), o.CheckpointsEnabled);
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.CheckpointsDecided), o.CheckpointsDecided);
-            _store.SetInt32(Collection, nameof(AstrogatorOptions.CheckpointRetentionDays),
-                AstrogatorOptions.ClampRetentionDays(o.CheckpointRetentionDays));
-            _store.SetInt32(Collection, nameof(AstrogatorOptions.CheckpointMaxFileMb),
-                AstrogatorOptions.ClampCheckpointMaxFileMb(o.CheckpointMaxFileMb));
-            _store.SetBoolean(Collection, nameof(AstrogatorOptions.CheckpointExtensionsAreWhitelist),
-                o.CheckpointExtensionsAreWhitelist);
-            _store.SetString(Collection, nameof(AstrogatorOptions.CheckpointExtensions),
-                JsonConvert.SerializeObject(AstrogatorOptions.NormalizeExtensions(o.CheckpointExtensions)));
+            var values = ToValues(o);
+            foreach (var change in Changes(_known, values, GetStoredList,
+                name => _store.PropertyExists(Collection, name)))
+            {
+                switch (change.Value)
+                {
+                    case bool flag: _store.SetBoolean(Collection, change.Key, flag); break;
+                    case int number: _store.SetInt32(Collection, change.Key, number); break;
+                    case List<string> list: _store.SetString(Collection, change.Key, JsonConvert.SerializeObject(list)); break;
+                    default: _store.SetString(Collection, change.Key, (string)change.Value); break;
+                }
+            }
+            // our own view, not the merged one: the next comparison has to find only what changes here
+            _known = values;
         }
+
+        /// <summary>The fonts any window has in its list — their files must stay.</summary>
+        public List<string> StoredCustomFonts() => GetPatterns(nameof(AstrogatorOptions.CustomFonts), new List<string>());
+
+        /// <summary>The auto-approve patterns as saved right now, also by other windows.</summary>
+        public List<string> RefreshAutoApprovePatterns()
+        {
+            var patterns = GetPatterns(nameof(AstrogatorOptions.AutoApprovePatterns), new List<string>());
+            _known[nameof(AstrogatorOptions.AutoApprovePatterns)] = new List<string>(patterns);
+            return patterns;
+        }
+
+        /// <summary>What to write so that exactly the differences between <paramref name="known"/> and
+        /// <paramref name="current"/> end up in the store. A list becomes the stored one plus the entries added and
+        /// minus the ones removed here.</summary>
+        internal static Dictionary<string, object> Changes(IReadOnlyDictionary<string, object> known,
+            IReadOnlyDictionary<string, object> current, Func<string, List<string>> storedList, Func<string, bool> isStored)
+        {
+            var changes = new Dictionary<string, object>();
+            foreach (var entry in current)
+            {
+                known.TryGetValue(entry.Key, out var before);
+                if (!(entry.Value is List<string> now))
+                {
+                    if (!Equals(before, entry.Value))
+                        changes[entry.Key] = entry.Value;
+                    continue;
+                }
+                var was = before as List<string> ?? new List<string>();
+                if (was.SequenceEqual(now, StringComparer.Ordinal))
+                    continue;
+                // nothing stored yet = the defaults this instance started with
+                var stored = isStored(entry.Key) ? storedList(entry.Key) : was;
+                changes[entry.Key] = stored
+                    .Where(item => now.Contains(item, StringComparer.OrdinalIgnoreCase)
+                        || !was.Contains(item, StringComparer.OrdinalIgnoreCase))
+                    .Concat(now.Where(item => !was.Contains(item, StringComparer.OrdinalIgnoreCase)))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
+            return changes;
+        }
+
+        /// <summary>Every persisted option by name: string, bool, int or a list of strings.</summary>
+        internal static Dictionary<string, object> ToValues(AstrogatorOptions o) => new Dictionary<string, object>
+        {
+            [nameof(AstrogatorOptions.ClaudeExecutablePath)] = o.ClaudeExecutablePath ?? "",
+            [nameof(AstrogatorOptions.DefaultModel)] = o.DefaultModel ?? "",
+            [nameof(AstrogatorOptions.DefaultEffortString)] = o.DefaultEffortString ?? "high",
+            [nameof(AstrogatorOptions.UltracodeEnabled)] = o.UltracodeEnabled,
+            [nameof(AstrogatorOptions.PermissionModeString)] = o.PermissionModeString ?? "ask",
+            [nameof(AstrogatorOptions.AutoAcceptCommands)] = o.AutoAcceptCommands,
+            [nameof(AstrogatorOptions.AutoApprovePatterns)] = new List<string>(Normalize(o.AutoApprovePatterns)),
+            [nameof(AstrogatorOptions.AccentColor)] = o.AccentColor ?? "",
+            [nameof(AstrogatorOptions.SyntaxTheme)] = AstrogatorOptions.NormalizeSyntaxTheme(o.SyntaxTheme),
+            [nameof(AstrogatorOptions.UserMessageColor)] = o.UserMessageColor ?? "",
+            [nameof(AstrogatorOptions.ColorBlindDiffs)] = o.ColorBlindDiffs,
+            [nameof(AstrogatorOptions.ShowMessageTimestamps)] = o.ShowMessageTimestamps,
+            [nameof(AstrogatorOptions.ShowRocketStage)] = o.ShowRocketStage,
+            [nameof(AstrogatorOptions.BubbleIntensity)] = AstrogatorOptions.NormalizeBubbleIntensity(o.BubbleIntensity),
+            [nameof(AstrogatorOptions.ChatFont)] = o.ChatFont ?? AstrogatorOptions.DefaultFont,
+            [nameof(AstrogatorOptions.ChatFontScale)] = AstrogatorOptions.ClampFontScale(o.ChatFontScale),
+            [nameof(AstrogatorOptions.CodeFont)] = o.CodeFont ?? AstrogatorOptions.DefaultFont,
+            [nameof(AstrogatorOptions.CodeFontScale)] = AstrogatorOptions.ClampFontScale(o.CodeFontScale),
+            [nameof(AstrogatorOptions.CustomFonts)] = new List<string>(Normalize(o.CustomFonts)),
+            [nameof(AstrogatorOptions.NoticeFetchEnabled)] = o.NoticeFetchEnabled,
+            [nameof(AstrogatorOptions.NoticeFetchDecided)] = o.NoticeFetchDecided,
+            [nameof(AstrogatorOptions.ModelCatalogFetchEnabled)] = o.ModelCatalogFetchEnabled,
+            [nameof(AstrogatorOptions.ModelCatalogFetchDecided)] = o.ModelCatalogFetchDecided,
+            [nameof(AstrogatorOptions.AutoUpdateEnabled)] = o.AutoUpdateEnabled,
+            [nameof(AstrogatorOptions.AutoUpdateDecided)] = o.AutoUpdateDecided,
+            [nameof(AstrogatorOptions.UpdateCheckEnabled)] = o.UpdateCheckEnabled,
+            [nameof(AstrogatorOptions.UpdateCheckDecided)] = o.UpdateCheckDecided,
+            [nameof(AstrogatorOptions.PromptTimeoutMinutes)] = AstrogatorOptions.ClampPromptTimeoutMinutes(o.PromptTimeoutMinutes),
+            [nameof(AstrogatorOptions.LastSeenVersion)] = o.LastSeenVersion ?? "",
+            [nameof(AstrogatorOptions.RestoreLastSession)] = o.RestoreLastSession,
+            [nameof(AstrogatorOptions.PromptSuggestions)] = o.PromptSuggestions,
+            [nameof(AstrogatorOptions.ToastNotifications)] = o.ToastNotifications,
+            [nameof(AstrogatorOptions.ToastOnlyWhenInactive)] = o.ToastOnlyWhenInactive,
+            [nameof(AstrogatorOptions.AutoAddActiveFile)] = o.AutoAddActiveFile,
+            [nameof(AstrogatorOptions.IncludeSelectedLines)] = o.IncludeSelectedLines,
+            [nameof(AstrogatorOptions.ActiveFileOnByDefault)] = o.ActiveFileOnByDefault,
+            [nameof(AstrogatorOptions.ThemeModeString)] = o.ThemeModeString ?? "auto",
+            [nameof(AstrogatorOptions.VerbosityString)] = o.VerbosityString ?? "normal",
+            [nameof(AstrogatorOptions.ReviewEditsInEditor)] = o.ReviewEditsInEditor,
+            [nameof(AstrogatorOptions.ReviewEditsAtTurnEnd)] = o.ReviewEditsAtTurnEnd,
+            [nameof(AstrogatorOptions.ArchiveAfterDays)] = AstrogatorOptions.ClampRetentionDays(o.ArchiveAfterDays),
+            [nameof(AstrogatorOptions.PastedRetentionDays)] = AstrogatorOptions.ClampRetentionDays(o.PastedRetentionDays),
+            [nameof(AstrogatorOptions.CheckpointsEnabled)] = o.CheckpointsEnabled,
+            [nameof(AstrogatorOptions.CheckpointsDecided)] = o.CheckpointsDecided,
+            [nameof(AstrogatorOptions.CheckpointRetentionDays)] = AstrogatorOptions.ClampRetentionDays(o.CheckpointRetentionDays),
+            [nameof(AstrogatorOptions.CheckpointMaxFileMb)] = AstrogatorOptions.ClampCheckpointMaxFileMb(o.CheckpointMaxFileMb),
+            [nameof(AstrogatorOptions.CheckpointExtensionsAreWhitelist)] = o.CheckpointExtensionsAreWhitelist,
+            [nameof(AstrogatorOptions.CheckpointExtensions)] = new List<string>(AstrogatorOptions.NormalizeExtensions(o.CheckpointExtensions)),
+        };
+
+        private List<string> GetStoredList(string name) =>
+            name == nameof(AstrogatorOptions.CheckpointExtensions)
+                ? GetCheckpointExtensions(new AstrogatorOptions())
+                : GetPatterns(name, new List<string>());
+
+        private List<string> GetCheckpointExtensions(AstrogatorOptions defaults) =>
+            _store.PropertyExists(Collection, nameof(AstrogatorOptions.CheckpointExtensions))
+                ? AstrogatorOptions.UpgradeDefaultExtensions( // an untouched pre-1.0.1 default gains the media types
+                    AstrogatorOptions.NormalizeExtensions(
+                        ParsePatterns(_store.GetString(Collection, nameof(AstrogatorOptions.CheckpointExtensions), ""))),
+                    GetBool(nameof(AstrogatorOptions.CheckpointExtensionsAreWhitelist), defaults.CheckpointExtensionsAreWhitelist))
+                : defaults.CheckpointExtensions;
 
         private string GetString(string name, string fallback) =>
             _store.PropertyExists(Collection, name) ? _store.GetString(Collection, name, fallback) : fallback;

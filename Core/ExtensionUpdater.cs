@@ -43,6 +43,8 @@ namespace CodeAstrogator.Core
         public ReleaseInfo? Latest { get; set; }
         public PendingUpdate? Staged { get; set; } // non-null = an update is ready to install
         public string? Error { get; set; }
+        /// <summary>A downloaded version was taken back on GitHub and has been thrown away.</summary>
+        public bool Withdrawn { get; set; }
     }
 
     /// <summary>
@@ -217,6 +219,14 @@ namespace CodeAstrogator.Core
                     result.Error = "Could not read the latest release from GitHub.";
                     result.Staged = pending;
                     return result;
+                }
+
+                // Downloaded, but no longer the newest: the release was pulled (it is broken) → don't install it.
+                if (pending != null && IsNewer(pending.Version, latest.Version))
+                {
+                    ClearPending(dir);
+                    pending = null;
+                    result.Withdrawn = true;
                 }
 
                 if (!IsNewer(latest.Version, installedVersion))

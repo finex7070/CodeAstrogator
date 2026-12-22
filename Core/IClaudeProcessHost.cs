@@ -66,6 +66,9 @@ namespace CodeAstrogator.Core
     {
         public int ExitCode { get; set; }
         public bool WasCancelled { get; set; }
+        /// <summary>The turn was stopped before the CLI got the prompt (checkpoint, probe, waiting for the last
+        /// process) — Claude never saw it.</summary>
+        public bool NeverStarted { get; set; }
         public string StdErrTail { get; set; } = "";
     }
 

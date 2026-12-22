@@ -56,6 +56,8 @@ namespace CodeAstrogator.Core
         // The CLI process of the current or last turn, while it is still alive. Guarded by _procLock.
         private readonly object _procLock = new object();
         private CliProcess? _proc;
+        // Cancelled by StopTurn: calls off the current turn as long as the CLI has not got its prompt. Guarded by _procLock.
+        private CancellationTokenSource? _startCts;
 
         // The result-event error text of the current turn (e.g. "API Error: …",
         // "Credit balance is too low"). The CLI reports many failures here on stdout
@@ -196,12 +198,18 @@ namespace CodeAstrogator.Core
             TotalTokens = 0;
         }
 
-        /// <summary>Stops the running turn (kills its process — and with it any background task).</summary>
+        /// <summary>Stops the running turn (kills its process — and with it any background task). A turn that has
+        /// not reached the CLI yet (see <see cref="RunTurnAsync"/>, <c>prepare</c>) never does.</summary>
         public void StopTurn()
         {
             CliProcess? p;
+            CancellationTokenSource? start;
             lock (_procLock)
+            {
                 p = _proc != null && _proc.State == ProcState.Turn ? _proc : null;
+                start = _startCts;
+            }
+            start?.Cancel();
             Cancel(p); // the exit completes the turn (WasCancelled)
         }
 
@@ -215,10 +223,24 @@ namespace CodeAstrogator.Core
             Cancel(p);
         }
 
-        /// <summary>Kills whatever process is left (tool window closing).</summary>
-        public void Shutdown() => _ = EndProcessAsync();
+        /// <summary>Asks the CLI to stop one task, during a turn or between turns. False when there is no process to ask.</summary>
+        public bool TryStopTask(string taskId)
+        {
+            lock (_procLock)
+            {
+                return _proc != null && (_proc.State == ProcState.Turn || _proc.State == ProcState.Idle)
+                    && _proc.Input?.TrySend(StreamJsonInput.BuildStopTaskRequest(taskId)) == true;
+            }
+        }
 
-        /// <summary>Like <see cref="Shutdown"/>, but completes when the lingering process has ended (no turn may run).</summary>
+        /// <summary>Kills whatever process is left (tool window closing); a turn about to start is called off.</summary>
+        public void Shutdown()
+        {
+            StopTurn();
+            _ = EndProcessAsync();
+        }
+
+        /// <summary>Completes when the lingering process has ended (no turn may run).</summary>
         public Task ShutdownAsync() => EndProcessAsync();
 
         private static void Cancel(CliProcess? p)
@@ -249,18 +271,33 @@ namespace CodeAstrogator.Core
         /// Runs one prompt. Throws <see cref="InvalidOperationException"/> when a turn
         /// is already running or the executable cannot be resolved. Returns when the turn is over
         /// (handed back at its result, or the process exited).
+        /// <para>The session is busy — and <see cref="StopTurn"/> works — from the moment this is called, not only once the
+        /// CLI runs: <paramref name="prepare"/> (the checkpoint before the prompt, which can take minutes the first
+        /// time) runs first, off the calling thread, as part of the turn. A turn stopped before the CLI got the
+        /// prompt completes with <see cref="ClaudeTurnExit.NeverStarted"/>; a <paramref name="prepare"/> still running
+        /// then is left to finish on its own.</para>
         /// </summary>
         public async Task RunTurnAsync(string prompt, string? executableOverride, string? workingDirectory,
-            IReadOnlyList<string>? imagePaths = null)
+            IReadOnlyList<string>? imagePaths = null, Func<CancellationToken, Task>? prepare = null)
         {
             if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0)
                 throw new InvalidOperationException("A turn is already running.");
+
+            // Not disposed: StopTurn may still hold it, and it has no timer.
+            var startCts = new CancellationTokenSource();
+            var stopped = startCts.Token;
+            lock (_procLock)
+                _startCts = startCts;
 
             // Set once the turn was handed back at its result — from then on the busy flag belongs to
             // whoever runs next.
             var handedBack = false;
             try
             {
+                if (prepare != null)
+                    await OrStoppedAsync(Task.Run(() => prepare(stopped)), stopped).ConfigureAwait(false);
+                stopped.ThrowIfCancellationRequested();
+
                 var exe = ClaudeExecutableLocator.Locate(executableOverride)
                           ?? throw new InvalidOperationException(
                               "Claude Code CLI not found. Install it (npm i -g @anthropic-ai/claude-code) " +
@@ -268,8 +305,10 @@ namespace CodeAstrogator.Core
 
                 // Which value means "ask about everything" depends on the installed CLI — probe it
                 // (cached per executable, hidden process) BEFORE mapping the mode below.
-                var capabilities = await ClaudeCliCapabilities.GetAsync(exe).ConfigureAwait(false);
-                AskPermissionModeArg = capabilities.AskPermissionModeArg;
+                var capabilities = await OrStoppedAsync(ClaudeCliCapabilities.GetAsync(exe), stopped).ConfigureAwait(false);
+                // Could not be read: insist on asking. Omitting the flag would run a current CLI in `auto`, which
+                // applies edits without a prompt; an old CLI without `manual` refuses to start, which is at least seen.
+                AskPermissionModeArg = capabilities.Known ? capabilities.AskPermissionModeArg : "manual";
                 var suggestions = Settings.PromptSuggestions && capabilities.SupportsPromptSuggestions;
                 var replay = capabilities.SupportsReplayUserMessages;
 
@@ -294,8 +333,12 @@ namespace CodeAstrogator.Core
                         // Anything still lingering (suggestion pending, background tasks under other
                         // settings) ends first, so two processes never write the same session.
                         await EndProcessAsync().ConfigureAwait(false);
+                        stopped.ThrowIfCancellationRequested();
                         turnDone = StartProcess(request, launchKey, suggestions, replay);
                     }
+                    // Stop between the check above and the process being registered finds no process
+                    if (stopped.IsCancellationRequested)
+                        StopTurn();
 
                     exit = await turnDone.ConfigureAwait(false);
                     if (exit == null)
@@ -319,14 +362,49 @@ namespace CodeAstrogator.Core
 
                 TurnCompleted?.Invoke(exit!, ComposeError(exit!));
             }
+            catch (OperationCanceledException) when (stopped.IsCancellationRequested)
+            {
+                TurnCompleted?.Invoke(new ClaudeTurnExit { ExitCode = -1, WasCancelled = true, NeverStarted = true }, null);
+            }
             finally
             {
+                lock (_procLock)
+                {
+                    if (_startCts == startCts)
+                        _startCts = null;
+                }
                 if (!handedBack)
                 {
                     Volatile.Write(ref _busy, 0);
                     TurnReleased?.Invoke();
                 }
             }
+        }
+
+        /// <summary>Waits for <paramref name="work"/>, but only until the turn is stopped (→ OperationCanceledException).
+        /// Abandoned work runs on; its failure is observed so it cannot surface as an unobserved exception.</summary>
+        private static async Task<T> OrStoppedAsync<T>(Task<T> work, CancellationToken stopped)
+        {
+            await OrStoppedAsync((Task)work, stopped).ConfigureAwait(false);
+#pragma warning disable VSTHRD003 // completed above
+            return await work.ConfigureAwait(false);
+#pragma warning restore VSTHRD003
+        }
+
+        private static async Task OrStoppedAsync(Task work, CancellationToken stopped)
+        {
+            var stop = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+#pragma warning disable VSTHRD003 // the caller just started it (or it is the shared capability probe)
+            using (stopped.Register(() => stop.TrySetResult(true)))
+                await Task.WhenAny(work, stop.Task).ConfigureAwait(false);
+            if (!work.IsCompleted)
+            {
+                _ = work.ContinueWith(t => _ = t.Exception, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+                stopped.ThrowIfCancellationRequested();
+            }
+            await work.ConfigureAwait(false);
+#pragma warning restore VSTHRD003
         }
 
         private ClaudeTurnRequest BuildRequest(string prompt, string exe, string? workingDirectory,
@@ -354,6 +432,8 @@ namespace CodeAstrogator.Core
             if (PermissionBridge?.IsAvailable == true
                 && !string.IsNullOrEmpty(PermissionBridge.McpConfigPath))
             {
+                if (PermissionBridge is McpPermissionBridge bridge)
+                    bridge.WorkspaceRoot = workingDirectory;
                 request.ExtraArgs.Add("--mcp-config");
                 request.ExtraArgs.Add(ClaudeCliProcessHost.Quote(PermissionBridge.McpConfigPath!));
                 request.ExtraArgs.Add("--allowedTools");
@@ -555,7 +635,8 @@ namespace CodeAstrogator.Core
                 return;
 
             Bookkeep(ev);
-            EventReceived?.Invoke(ev);
+            // A failing listener must not keep the result below from ending the turn.
+            Guarded(() => EventReceived?.Invoke(ev));
 
             if (ev is TurnResultEvent r && string.IsNullOrEmpty(r.ParentToolUseId))
                 OnTurnResult(proc, r);
@@ -617,10 +698,16 @@ namespace CodeAstrogator.Core
                 proc.TurnDone = null;
                 proc.FollowUp = false;
             }
-            TurnCompleted?.Invoke(new ClaudeTurnExit { ExitCode = 0 }, error);
+            Guarded(() => TurnCompleted?.Invoke(new ClaudeTurnExit { ExitCode = 0 }, error));
             Volatile.Write(ref _busy, 0);
-            TurnReleased?.Invoke();
+            Guarded(() => TurnReleased?.Invoke());
             done?.TrySetResult(null);
+        }
+
+        private static void Guarded(Action raise)
+        {
+            try { raise(); }
+            catch (Exception ex) { System.Diagnostics.Trace.TraceError("CodeAstrogator: session event handler failed: " + ex); }
         }
 
         private void OnExit(CliProcess proc, ClaudeTurnExit? exit, Exception? failure)

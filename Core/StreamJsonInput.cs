@@ -96,5 +96,20 @@ namespace CodeAstrogator.Core
                 ["request_id"] = requestId,
                 ["request"] = new JObject { ["subtype"] = "get_context_usage" },
             }.ToString(Formatting.None) + "\n";
+
+        /// <summary>Prefix of the <c>request_id</c> of our stop requests; the task id follows, so an error answer names its task.</summary>
+        public const string StopTaskRequestPrefix = "astrogator-stop-";
+
+        /// <summary>
+        /// Control request that stops one running task and nothing else: a background agent has no process of its own to kill
+        /// (measured 2.1.355: the agent and the commands it runs are reported as stopped, other tasks go on).
+        /// </summary>
+        public static string BuildStopTaskRequest(string taskId) =>
+            new JObject
+            {
+                ["type"] = "control_request",
+                ["request_id"] = StopTaskRequestPrefix + taskId,
+                ["request"] = new JObject { ["subtype"] = "stop_task", ["task_id"] = taskId },
+            }.ToString(Formatting.None) + "\n";
     }
 }
