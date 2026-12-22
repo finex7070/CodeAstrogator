@@ -1625,6 +1625,9 @@
     // orphaned thinking: the turn reached a terminal state (Stop/error/normal end) — drop any
     // "✻ Thinking…" line that never got a thinking.end (interrupted turns emit none).
     if (s !== "working" && s !== "waiting-permission") finalizeActiveThinking();
+    // same for a streaming answer: a stopped turn's killed CLI often sends no assistant.end, which left the
+    // blinking caret behind and the text un-rendered (raw markdown) — finish it like a normal end
+    if (s !== "working" && s !== "waiting-permission") finalizeActiveAssistant();
     // same for tool cards that never got a tool.result (Stop mid-command: the killed CLI sends none)
     if (s === "ready" || s === "error") finalizeRunningToolCards();
   }
@@ -2705,6 +2708,12 @@
     addCopyMarkdownButton(a.el, md);
     state.activeAssistant = null;
     if (atBottom) scrollToBottom();
+  }
+
+  /** The turn is over but the streaming answer never got its assistant.end (Stop / error): render it. */
+  function finalizeActiveAssistant() {
+    const a = state.activeAssistant;
+    if (a) assistantEnd(a.id);
   }
 
   // -------------------------------------------------------------------------
@@ -8173,8 +8182,7 @@
     function onStop() {
       stopped = true;
       clearTimers();
-      const a = state.activeAssistant;
-      if (a) handle({ type: "assistant.end", id: a.id });
+      // like the real host: the killed CLI sends no assistant.end — the "ready" status finishes the answer
       sendIn("system.note", { id: nid("n"), text: "Turn stopped" }, 0); // decision #11
       sendIn("status", { state: "ready" }, 10);
     }

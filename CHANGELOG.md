@@ -4,6 +4,14 @@ All notable changes to Code Astrogator are documented in this file.
 
 ---
 
+## [1.4.6] – 2026-12-18
+
+### Added
+- **Claude Opus 5.6 and Claude Sonnet 5.6 in the model picker.** They are now the top Opus and Sonnet entries; Opus 5.5 and Sonnet 5.5 move to "More models".
+
+### Fixed
+- **No more blinking cursor after stopping a turn.** When you stopped Claude while it was writing an answer, the message could keep its blinking cursor and show its raw formatting. It is now finished properly as soon as the turn has stopped.
+
 ## [1.4.5] – 2026-12-17
 
 ### Added
