@@ -534,6 +534,10 @@ compact_boundary evaluation) — details in the respective sections below.
   leaves `working`/`waiting-permission` for a terminal state — the transient line is removed,
   a streamed card just loses its spinner. (Mirrors the permission-card expiry in the same hook;
   no-op on normal turns where `thinking.end` already cleared it.)
+  **Same for the streaming answer (2026-12-18, 1.4.6):** a stopped turn's killed CLI often sends no
+  `assistant.end` either — the message kept its blinking caret and its raw (un-rendered) markdown.
+  `applyStatus` now also calls `finalizeActiveAssistant` (= `assistantEnd` for the open message) on a
+  terminal status. The mock's Stop no longer posts an `assistant.end` itself, so it reproduces the host.
 - **`accent.set` (web → host)** `{ color }` — custom brand color (CSS hex `#rgb`/`#rrggbb`, or ""
   = default). The host validates (`NormalizeHexColor`), stores it in `AstrogatorOptions.AccentColor` +
   `SaveOptions`. `session.init` additionally carries **`accent`**; the UI applies it via `applyAccent`
@@ -1617,6 +1621,12 @@ the VS Code extension behave: `docs/git-checkpoints-plan.md`.
     Fable 5. `claude-mythos-5-2` exists too — Project Glasswing only, not in the catalog. CLI 2.1.319 does **not**
     know the ID yet (no `claude-fable-5-2` in its binary) ⇒ hidden by the probe, Fable 5.1 stays on top until a CLI
     update. Everything else unchanged (all other entries still Active).
+  - **2026-12-22 — Claude Opus 5.6 + Claude Sonnet 5.6** (`claude-opus-5-6`, `claude-sonnet-5-6`, both retirement
+    not sooner than 2027-12-21) added as the newest opus/sonnet; Opus 5.5 and Sonnet 5.5 moved into the older
+    generations right after the top rows. CLI 2.1.352 already resolves both (`/model --model …` → label, no model
+    call). Still left out: Mythos 5/5.1/5.2 (limited availability — verified organizations only; the CLI knows the
+    IDs on every account, so the probe would show them to users who cannot run them). Opus 4.5 is now deprecated
+    (retires 2027-01-22) — never was in the catalog. Haiku 4.5 still Active.
   - **Where the remote catalog comes from:** `noticeBranch` in `WebUI/config.js` is still `"master"`, but the
     repo only has `main` + `develope`. `raw.githubusercontent.com` serves `master` as the alias of the
     renamed default branch (`…/master/models.json` → 200, same content as `main`), so the fetch works — but
