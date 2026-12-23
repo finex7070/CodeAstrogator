@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using CodeAstrogator.Core;
 using CodeAstrogator.Options;
 using CodeAstrogator.Services;
 using CodeAstrogator.Standalone;

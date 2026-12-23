@@ -388,15 +388,18 @@ namespace CodeAstrogator.Bridge
             {
                 bool moved;
                 lock (_history)
+                using (DataLock.Take()) // at once: another window must not find it in both places
                 {
-                    moved = _history.MoveToArchive(sessionId);
+                    _history.TakeOver();
+                    moved = !ChatClaim.IsTakenElsewhere(sessionId) && _history.MoveToArchive(sessionId);
                     if (moved)
                         _history.Save();
                 }
                 if (moved)
                     ChatHousekeeping.Mark(CliTranscripts.Scan(), sessionId, archived: true);
                 else if (tab == null)
-                    PostNotify("This chat could not be moved to the archive.");
+                    PostNotify(ChatClaim.IsTakenElsewhere(sessionId)
+                        ? "Claude is working in this chat in another window." : "This chat could not be moved to the archive.", "warning");
                 SendSessionList();
                 SendArchiveList();
             });

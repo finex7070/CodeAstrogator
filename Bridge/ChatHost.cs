@@ -70,7 +70,7 @@ namespace CodeAstrogator.Bridge
         public event Action? WorkspaceChanged;
         protected void RaiseWorkspaceChanged() => WorkspaceChanged?.Invoke();
 
-        /// <summary>For the "Folder" section of the gear menu: the host→web <c>folder.state</c> { folder, recent[] }. Null
+        /// <summary>For the "Workspace" section of the gear menu: the host→web <c>folder.state</c> { folder, recent[] }. Null
         /// where the program has its own way to open a folder (Visual Studio) — the page then shows no such section.</summary>
         public virtual JObject? BuildFolderState() => null;
 
@@ -127,7 +127,15 @@ namespace CodeAstrogator.Bridge
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             ReloadOptions(); // show what is saved, not what this window last knew
-            ShowSettingsWindow(_options);
+            _settingsWindowOpen = true;
+            try
+            {
+                ShowSettingsWindow(_options);
+            }
+            finally
+            {
+                _settingsWindowOpen = false;
+            }
         }
 
         // ── version and updates ──────────────────────────────────────────────
@@ -216,6 +224,16 @@ namespace CodeAstrogator.Bridge
             Copy(from: _options, to: copy);
             return copy;
         }
+
+        /// <summary>Called every few seconds: a setting changed in another window applies here, too — not while the settings
+        /// window is open, it works on its own copy.</summary>
+        public void ReloadOptionsIfChanged()
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            if (!_settingsWindowOpen && _store?.ChangedElsewhere == true)
+                ReloadOptions();
+        }
+        private bool _settingsWindowOpen;
 
         /// <summary>Takes over what other windows have saved since this one read the settings.</summary>
         private void ReloadOptions()

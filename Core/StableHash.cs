@@ -2,10 +2,10 @@ using System;
 using System.Security.Cryptography;
 using System.Text;
 
-namespace CodeAstrogator.Standalone
+namespace CodeAstrogator.Core
 {
-    /// <summary>A short name for a path that is the same in every process (upper/lower case and a trailing slash don't
-    /// matter).</summary>
+    /// <summary>A short name for a path or an id that is the same in every process (upper/lower case and a trailing slash
+    /// don't matter).</summary>
     internal static class StableHash
     {
         public static string Of(string path)

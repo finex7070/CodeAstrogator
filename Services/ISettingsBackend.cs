@@ -2,10 +2,14 @@ using System;
 
 namespace CodeAstrogator.Services
 {
-    /// <summary>Where <see cref="AstrogatorSettingsStore"/> keeps its values: Visual Studio's settings store or the
-    /// standalone app's JSON file. Several windows write to the same place, so reads show what is saved now.</summary>
+    /// <summary>Where <see cref="AstrogatorSettingsStore"/> keeps its values: a JSON file for the extension and the app
+    /// (<see cref="JsonSettingsBackend"/>); Visual Studio's own store is only read once, to bring the values over
+    /// (<see cref="SettingsImport"/>). Several windows write to the same place, so reads show what is saved now.</summary>
     internal interface ISettingsBackend
     {
+        /// <summary>Differs after every change of the saved values.</summary>
+        long Stamp { get; }
+
         /// <summary>Picks up what other windows have saved.</summary>
         void Refresh();
 

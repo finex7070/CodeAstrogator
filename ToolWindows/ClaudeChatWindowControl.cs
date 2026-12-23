@@ -164,7 +164,7 @@ namespace CodeAstrogator.ToolWindows
         {
             await package.JoinableTaskFactory.SwitchToMainThreadAsync();
 
-            var userDataFolder = Path.Combine(Core.AppInfo.DataDir, "WebView2");
+            var userDataFolder = Core.AppInfo.BrowserDir;
             Directory.CreateDirectory(userDataFolder);
 
             TrySetLoaderDllFolderPath();

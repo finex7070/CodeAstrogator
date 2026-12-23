@@ -19,7 +19,7 @@ Major only on request.
   ✕ Rejected**, collapsible with chevron on the left + line numbers; read-only commands don't prompt;
   decided card survives reload.
 - ⏳ **Still to be verified (2026-06-04, only build/mock checked):**
-  1. **Settings via the new window** (WritableSettingsStore): gear → "Advanced options…"
+  1. **Settings via the new window**: gear → "Advanced options…"
      → window opens, all options editable (Model/Effort have moved into the popover),
      theme-consistent (Dark/Light: text + field
      backgrounds follow); "Reset to defaults" loads defaults into the form; changes apply live and
@@ -128,6 +128,7 @@ still holds**: measured at `tools/call` time, `old_string` was still on disk and
   interface (`IRemoteControlHost`, `ITurnReviewHost`, both on `Core/IChatTab`) and the CLI / editor through
   `RemoteControlCli` / `ITurnReviewEditor`, so they are tested without VS (`RemoteControlTests`, `TurnReviewsTests`).
   They have no thread checks of their own: `ChatSession` checks in the interface members that need the UI thread.
+- `Bridge/ChatSharing.cs` — the same chats in several windows (`Core/ChatClaim`, `Core/DataLock`, see "One data folder").
 - `Services/` — `ThemeService` (VS colors → CSS vars), `SessionHistoryStore`
   (JSON persistence), `ActiveDocumentTracker` (`IVsMonitorSelection` → active editor file),
   `WindowsToastNotifier` (Windows notifications, see "Windows notifications (toasts)"; texts in `Core/ToastContent`).
@@ -153,20 +154,21 @@ implementation (the code moved there unchanged from `CodeAstrogatorPackage`, `We
   `VsResourceKeys`), so the shared files need no `#if`. `Microsoft.VisualStudio.Threading` is a normal package and works
   without VS. The only `#if` is in `WindowsToastNotifier`: .NET 5+ has no built-in WinRT, the types come from
   `Microsoft.Windows.SDK.NET`.
-- `Core/AppInfo`: the program's name in texts and the data folder. The app uses `%LocalAppData%\CodeAstrogator.Standalone`, so
-  its chats, settings and checkpoints are separate from the extension's. Use `AppInfo.DataDir`, never the folder name.
+- `Core/AppInfo`: the program's name in texts and the data folder. Both programs use the same one (see
+  "One data folder"). Use `AppInfo.DataDir`, never the folder name.
 - The page gets `hostName` and `hasEditor` with `session.init`. Without an editor it hides both edit reviews and "Insert into
   editor"; `ChatHost.ReviewEditsInEditor/-AtTurnEnd` are off there, whatever is saved.
-- The app's window has no controls of its own: the folder menu is the "Folder" section at the top of the gear popover. Contract:
+- The app's window has no controls of its own: the folder menu is the "Workspace" section at the top of the gear popover. Contract:
   host→web `folder.state { folder, recent[] }` (on `ready`, after a switch and on `folder.refresh`; the extension never sends it,
-  so the page shows no section there), web→host `folder.open { path? }` (none = folder dialog), `folder.newWindow`,
+  so the page shows no section there), web→host `folder.open { path }`, `folder.change` (the start page), `folder.newWindow`,
   `folder.reveal`. Ctrl+O and Ctrl+Shift+N are handled by the page (by WPF only on the start page).
-- Debug builds take another data folder from the `CODEASTROGATOR_DATA` environment variable — use it for tests.
-- Settings: `AstrogatorSettingsStore` works on an `ISettingsBackend` (`VsSettingsBackend` / `JsonSettingsBackend`, a JSON file
-  with a named lock and the same merge between windows).
+- Debug builds take another data folder from the `CODEASTROGATOR_DATA` environment variable — use it for tests. With
+  `CODEASTROGATOR_AS_VS=1` the app plays the extension (own browser folder, no `FolderClaim`): two windows on one folder.
+- Settings: `AstrogatorSettingsStore` works on an `ISettingsBackend` (`JsonSettingsBackend`: `settings.json`, for both
+  programs; `VsSettingsBackend` is only read once, for the import).
 
-**The app.** One process per window, one window per folder (`FolderClaim`, a named event: two windows on a folder would save the
-same history over each other). Files open through `EditorCommand` (setting "Your editor"; default VS Code, else Notepad): started
+**The app.** One process per window, one window per folder (`FolderClaim`, a named event). The
+extension does not take part in that: it may have the same folder open. Files open through `EditorCommand` (setting "Your editor"; default VS Code, else Notepad): started
 directly, never through a shell, and `.cmd`/`.bat` are refused, because the file name comes from the model.
 
 **Installer and updates (Velopack).** The package id `CodeAstrogatorApp` is also the install folder under `%LocalAppData%`, and
@@ -202,6 +204,40 @@ marketplace.visualstudio.com/manage → publisher CodeAstrogator → Trusted Pub
   `-oidc` of 18.12.1606 fails earlier (microsoft/vsmarketplace#2310). The action does the exchange itself and uploads with 18.12.1606.
 - The tool checks tags and texts only after it has the GitHub identity, so a local run with `-oidc` does not show such errors.
   Limits: name 80, description 280, 3 categories.
+
+## One data folder (2.0.3, 2026-12-23)
+User request: extension and app share chats and settings. Both use `%LocalAppData%\CodeAstrogator`: history, archive, checkpoints,
+`settings.json`, pasted images, fonts, model cache. Separate are only the browser folder (`WebView2` / `WebView2.App` — its processes
+belong to one program; dismissed announcements live there, too) and the Windows notification id. A chat belongs to a **folder**: the
+app has to open the folder of the solution, not one above or below it.
+
+**Several windows, one history file.** Every window holds all chats of its workspace, so none may write just what it holds.
+- `SessionHistoryStore` remembers a fingerprint per chat of what the file held when it last read or wrote it. `Save` first merges
+  what is in the file now (`TakeOver`/`Merge`): changed there only → taken over; changed here only → stays; both → the later one;
+  missing there → archived or deleted, unless something new happened here. A chat Claude is working on here (`IsWorking`) is never touched.
+- A new chat changes its id when Claude Code gives it one; the other window recognizes it by its first message (`RenamedTo`).
+- File format 3. Versions up to 2.0.2 write format 2 and **overwrite what others have saved**. A window that finds format 2
+  puts its own chats back, never takes a missing chat for deleted, and warns once.
+- The strip (which chats are in the header) belongs to the window; the file has that of the last one that saved.
+- `DataLock` (named mutex per data folder) covers every read-change-write of shared files: history, archive, retention.
+- `Bridge/ChatSharing.cs` looks every 2 s whether the files have a new time stamp, and shows changes (chat, lists, settings).
+
+**One window works in a chat at a time** (`ChatClaim`, a named event per chat id; Windows drops it when the process ends, so a crash
+leaves nothing behind). Taken for a turn, background tasks, a queued prompt, a rewind and Remote Control; given back about two
+seconds after the work has ended and been saved. The other windows get `chat.elsewhere { on }` (also `elsewhere` in `session.init`):
+Send is off, a hint says why, the tab shows the working mark. If both send at the same moment, one gets its prompt and attachments
+back into the input. Turns always continue the saved session id, so the CLI goes on in the same conversation.
+
+**Settings.** One `settings.json`; "Settings and several VS windows" applies to all windows, and changes are now taken over within
+two seconds (not while the settings window is open). On its first start the extension imports what was set in Visual Studio's store
+(`SettingsImport`, marker `ImportedFromVisualStudio`); those values win over the app's. The old store stays as it is.
+
+**The app's former folder** `CodeAstrogator.Standalone` (2.0.2 only) is copied in on the first start (`Standalone/FormerDataFolder`);
+what is there already stays. The old folder is a backup and is deleted 30 days later (`moved.txt` has the date). If both programs had checkpoints
+of the same folder, the extension's stay: two shadow repos cannot be combined, so the app's old chats lose their rewind buttons.
+
+Tested: `SharingTests`; two real windows with a fake CLI (take over, lock, go on in the same session, both at once, theme,
+restart); the move with a copy of real data (101 chats, none lost). **Not checked:** the extension itself in Visual Studio next to the app.
 
 ## Notice/announcement + update banner (2026-06-10, generalized + remote-gated + update check 2026-06-16)
 - **What:** Generic notice bar **below the header** (`#notice-banner` in `index.html`,
@@ -1151,7 +1187,7 @@ element and no `data-season`, so it looks and behaves as before.
   filter while typing, folder selection drills further). Typing `@` directly triggers it too.
 - *Browse the web* → inserts `@browser:` at the caret (no autocomplete for it).
 
-## Settings (WritableSettingsStore + own settings window, 2026-06-04 — CURRENT)
+## Settings (own settings window, 2026-06-04; storage since 2.0.3: `settings.json`)
 - **Why the switch:** The Unified-Settings **in-proc API does not work in VS 2026** —
   `GetServiceAsync<VisualStudioExtensibility>()` permanently throws `ServiceUnavailableException`
   ("service unavailable"), even after 30 s of retries. The in-proc Extensibility service host
@@ -1160,7 +1196,8 @@ element and no `data-season`, so it looks and behaves as before.
   Extensibility hybrid layer was **removed** (Extension class + `SettingDefinitions` deleted,
   `VssdkCompatibleExtension` + Extensibility packages from the csproj, `ExtensionType` from the
   manifest → back to **pure VSSDK**; the MSB4011/CEE0027 warnings are gone with it).
-- **Storage:** `Services/AstrogatorSettingsStore` wraps the classic **`WritableSettingsStore`**
+- **Storage since 2.0.3:** `settings.json`, shared with the app (see "One data folder"). **Before:**
+  `Services/AstrogatorSettingsStore` wrapped the classic **`WritableSettingsStore`**
   (`ShellSettingsManager` → `SettingsScope.UserSettings`, collection `CodeAstrogator`).
   Always available in-proc, synchronous, no preview API. The package reads at load into the
   `AstrogatorOptions` snapshot (`GetOptions()`), writes via `SaveOptions()`/`UpdateOptions()`
@@ -1211,13 +1248,13 @@ element and no `data-season`, so it looks and behaves as before.
   - *Pasted:* deletes files in `pasted\` with `LastWriteTimeUtc` older than the cutoff.
   - *Checkpoints:* `GitCheckpointService.PruneAllAsync` — third window
     `CheckpointRetentionDays` (default **30**); see the "File checkpoints / rewind" section.
-  - *History:* `ChatHousekeeping.SweepAll` — every workspace, only chats the CLI has deleted; holds `FileLock` over read and write.
+  - *History:* `ChatHousekeeping.SweepAll` — every workspace, only chats the CLI has deleted; holds `DataLock` over read and write.
 
 - **History files are written atomically (2026-12-22, `Core/AtomicFile`):** temp file + `File.Replace`. A kill during the
   old `File.WriteAllText` left truncated JSON; the next load gave an empty store and the next save **erased every chat
   of the workspace**. Now a damaged file is copied to `<file>.corrupt-<time>` before anything is written, and a locked
   one is read again before the first save (`_unread`, its chats are merged in); both are reported as a banner
-  (`TakeLoadProblem`). `SessionHistoryStore.FileLock` serializes load, save and the retention sweep in this process.
+  (`TakeLoadProblem`). `DataLock` serializes load, save and the retention sweep, also between processes.
 
 ## File checkpoints / rewind (2026-08-28)
 Desktop-app parity feature: every message can be rewound to. Plan + research on how Claude Desktop /
@@ -3405,10 +3442,10 @@ Every VS instance keeps its own `AstrogatorOptions` copy. `AstrogatorSettingsSto
 change in one window took back what another had changed. It now writes only the values that differ from what this
 instance last read or wrote (`_known`, `Changes`); the lists (patterns, fonts, extensions) are merged: stored list + added
 here − removed here. `_known` stays this window's own view, not the merged one — otherwise the next save would take the
-other window's entries for removed. Same value changed in both = last writer wins. Other windows' changes are taken over when the
+other window's entries for removed. Same value changed in both = last writer wins. Other windows' changes are taken over within two seconds (2.0.3), when the
 settings window opens (`ReloadOptions`) and, for the auto-approve patterns, before every turn, so a removed pattern stops
 working everywhere. Unused font files are only deleted if no window lists them (`FontsInUse`). The merge is unit-tested
-(`SettingsMergeTests`); that VS shows one instance's writes to another one right away is assumed, not verified.
+(`SettingsMergeTests`). Since 2.0.3 the values are in `settings.json`, for the app's windows as well.
 
 ## Miscellaneous
 - **Session history: persisted** as JSON per workspace under
@@ -3416,7 +3453,7 @@ working everywhere. Unused font files are only deleted if no window lists them (
   the tool window, saved after each turn / session change / on close.
   400 messages per session; no cap on the number of chats since 2.0.0 (old ones are in the archive, one file each). CLI sessions remain
   resumable via `--resume` also across VS restarts (the CLI keeps the conversations itself).
-  Note: two parallel VS instances on the same solution → last writer wins.
+  Several windows on the same folder: see "One data folder".
 - Browser test of the UI: open `WebUI/index.html` directly (mock adapter active, simulates a
   complete turn incl. tool card and permission/diff card).
 - Build: VS-2026-MSBuild (`…\18\Community\MSBuild\Current\Bin\MSBuild.exe`),

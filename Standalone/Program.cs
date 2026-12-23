@@ -5,17 +5,15 @@ using System.Threading;
 using System.Windows;
 using System.Windows.Threading;
 using CodeAstrogator.Core;
+using CodeAstrogator.Services;
 using Microsoft.VisualStudio.Shell;
 using Velopack;
 
 namespace CodeAstrogator.Standalone
 {
-    /// <summary>Entry point: <c>CodeAstrogator.exe [folder]</c>. Every window is its own process, like Visual Studio.</summary>
+    /// <summary>Entry point: <c>CodeAstrogator.exe [folder]</c>; without one it starts with the start page. Every window is its own process, like Visual Studio.</summary>
     internal static class Program
     {
-        /// <summary>Opens the start page instead of the last folder ("New window").</summary>
-        internal const string NewWindowArgument = "--new-window";
-
         [STAThread]
         private static void Main(string[] args)
         {
@@ -24,12 +22,16 @@ namespace CodeAstrogator.Standalone
             VelopackApp.Build().SetAutoApplyOnStartup(false).Run();
 
             AppInfo.HostName = "Code Astrogator";
-            AppInfo.DataFolderName = "CodeAstrogator.Standalone";
+            AppInfo.IsApp = true;
 #if DEBUG
             // try things out without touching the real chats and settings
             if (Environment.GetEnvironmentVariable("CODEASTROGATOR_DATA") is { Length: > 0 } dataFolder)
                 AppInfo.DataFolderName = dataFolder;
+            // plays Visual Studio next to the app: a second window on the same folder
+            if (Environment.GetEnvironmentVariable("CODEASTROGATOR_AS_VS") == "1")
+                AppInfo.IsApp = false;
 #endif
+            FormerDataFolder.MoveIn();
             ThreadHelper.MainThread = Thread.CurrentThread;
             SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
 
@@ -43,7 +45,7 @@ namespace CodeAstrogator.Standalone
             AppDomain.CurrentDomain.UnhandledException += (_, e) => Log(e.ExceptionObject as Exception);
 
             using var host = new StandaloneHost();
-            host.LoadSettings(() => new JsonSettingsBackend(Path.Combine(AppInfo.DataDir, "settings.json")));
+            host.LoadSettings(() => new JsonSettingsBackend(JsonSettingsBackend.DefaultFile));
             AppTheme.Apply(AppTheme.IsDark(host.GetOptions().ThemeModeString));
             host.RunRetentionCleanup();
 
@@ -51,10 +53,7 @@ namespace CodeAstrogator.Standalone
             host.SetWindow(window);
             var folder = args.FirstOrDefault(a => !a.StartsWith("--", StringComparison.Ordinal))
                 ?.TrimEnd('"'); // "C:\Repo\" arrives as C:\Repo" — the backslash escapes the closing quote
-            var opened = folder != null
-                ? window.OpenFolder(folder)
-                : args.Contains(NewWindowArgument) || window.OpenLastFolder();
-            if (!opened && folder != null && Directory.Exists(folder))
+            if (folder != null && !window.OpenFolder(folder) && Directory.Exists(folder))
                 return; // that folder has a window already, which is in front now
             app.Run(window);
             host.InstallUpdateOnExit();

@@ -46,13 +46,13 @@ namespace CodeAstrogator.Services
         /// <summary>The archived chats, latest first.</summary>
         public IReadOnlyList<ArchivedChat> List()
         {
-            lock (SessionHistoryStore.FileLock)
+            using (DataLock.Take())
                 return Refresh().OrderByDescending(chat => chat.UpdatedAtUtc).ToList();
         }
 
         public ArchivedChat? Find(string id)
         {
-            lock (SessionHistoryStore.FileLock)
+            using (DataLock.Take())
                 return Refresh().FirstOrDefault(chat => string.Equals(chat.Id, id, StringComparison.OrdinalIgnoreCase));
         }
 
@@ -60,7 +60,7 @@ namespace CodeAstrogator.Services
         /// drop its own copy then.</summary>
         public void Put(SessionRecord record)
         {
-            lock (SessionHistoryStore.FileLock)
+            using (DataLock.Take())
             {
                 var index = Refresh();
                 var path = Path.Combine(_dir, FileNameFor(record.Id));
@@ -75,7 +75,7 @@ namespace CodeAstrogator.Services
         /// <summary>The whole chat; null when it is not here or its file cannot be read.</summary>
         public SessionRecord? Read(string id)
         {
-            lock (SessionHistoryStore.FileLock)
+            using (DataLock.Take())
             {
                 var chat = Find(id);
                 return chat == null ? null : ReadFile(Path.Combine(_dir, chat.FileName));
@@ -85,7 +85,7 @@ namespace CodeAstrogator.Services
         /// <summary>Drops the chat's file. False when it could not be deleted.</summary>
         public bool Remove(string id)
         {
-            lock (SessionHistoryStore.FileLock)
+            using (DataLock.Take())
             {
                 var index = Refresh();
                 var chat = index.FirstOrDefault(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));

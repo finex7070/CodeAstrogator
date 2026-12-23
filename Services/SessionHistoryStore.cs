@@ -110,6 +110,25 @@ namespace CodeAstrogator.Services
             return record;
         }
 
+        /// <summary>Everything from another copy of this chat. The object stays the same — a tab shows it.</summary>
+        internal void TakeFrom(SessionRecord other, bool withMode)
+        {
+            Id = other.Id;
+            Title = other.Title;
+            UpdatedAtUtc = other.UpdatedAtUtc;
+            HasCliSession = other.HasCliSession;
+            ContextTokens = other.ContextTokens;
+            ContextWindow = other.ContextWindow;
+            ContextUsage = other.ContextUsage;
+            CostTotalUsd = other.CostTotalUsd;
+            PromptSuggestion = other.PromptSuggestion;
+            RestoreNote = other.RestoreNote;
+            if (withMode)
+                Mode = other.Mode;
+            Messages.Clear();
+            Messages.AddRange(other.Messages);
+        }
+
         /// <summary>A missing or unreadable time counts as "now": never delete on ambiguity.</summary>
         internal static DateTime ParseTimestamp(JToken? token)
         {
@@ -138,8 +157,10 @@ namespace CodeAstrogator.Services
     internal sealed class SessionHistoryStore
     {
         /// <summary>Version of the history file: 2 = the header strip and the archive (2.0.0). An older file is kept once as
-        /// <c>.bak</c> and its strip is filled with the latest chats.</summary>
-        internal const int Format = 2;
+        /// <c>.bak</c> and its strip is filled with the latest chats. 3 = written by a version that merges with what other
+        /// windows have saved (2.0.3); the content is the same, older versions read it.</summary>
+        internal const int Format = 3;
+        private const int FormatWithStrip = 2;
 
         private readonly List<SessionRecord> _sessions = new List<SessionRecord>();
         private readonly List<SessionRecord> _open = new List<SessionRecord>(); // in the strip, left to right
@@ -168,10 +189,6 @@ namespace CodeAstrogator.Services
         /// what the next start restores. Empty for files from before tabs existed.</summary>
         public IReadOnlyList<string> SavedOpenIds { get; private set; } = Array.Empty<string>();
         public string? SavedActiveId { get; private set; }
-
-        /// <summary>Serializes access to the history files within this process: the retention sweep rewrites them in the
-        /// background while the panel loads or saves.</summary>
-        internal static readonly object FileLock = new object();
 
         // The file exists but could not be read (locked). Saving now would replace all its chats with what this
         // store holds — Save reads it first (see TryRecoverUnreadFile).
@@ -206,12 +223,14 @@ namespace CodeAstrogator.Services
         {
             var store = new SessionHistoryStore { _path = path, Archive = ArchiveStore.For(path) };
             string text;
+            string? stamp;
             try
             {
-                lock (FileLock)
+                using (DataLock.Take())
                 {
                     if (!File.Exists(path))
                         return store;
+                    stamp = StampOf(path);
                     text = AtomicFile.ReadAllText(path);
                 }
             }
@@ -235,7 +254,8 @@ namespace CodeAstrogator.Services
                     if (token is JObject s)
                         store._sessions.Add(SessionRecord.FromJson(s));
                 }
-                store.IsFromOlderVersion = store._sessions.Count > 0 && (root.Value<int?>("format") ?? 1) < Format;
+                store.IsFromOlderVersion = store._sessions.Count > 0 && (root.Value<int?>("format") ?? 1) < FormatWithStrip;
+                store.RememberSaved(stamp);
             }
             catch
             {
@@ -260,7 +280,7 @@ namespace CodeAstrogator.Services
             try
             {
                 var backup = BackupPath(path);
-                lock (FileLock)
+                using (DataLock.Take())
                 {
                     if (File.Exists(backup))
                         return;
@@ -283,9 +303,9 @@ namespace CodeAstrogator.Services
                 foreach (var archived in Archive?.List() ?? Array.Empty<ArchivedChat>())
                 {
                     var record = Find(archived.Id);
-                    if (record == null)
+                    if (record == null || _goneElsewhere.Contains(record))
                         continue;
-                    if (record.UpdatedAtUtc > archived.UpdatedAtUtc || SavedOpenIds.Contains(record.Id, StringComparer.OrdinalIgnoreCase))
+                    if (record.UpdatedAtUtc > archived.UpdatedAtUtc || SavedOpenIds.Contains(record.Id, StringComparer.OrdinalIgnoreCase) || _open.Contains(record))
                         Archive!.Remove(record.Id);
                     else
                         _sessions.Remove(record);
@@ -302,7 +322,7 @@ namespace CodeAstrogator.Services
             var aside = _path + ".corrupt-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
             try
             {
-                lock (FileLock)
+                using (DataLock.Take())
                     File.Copy(_path!, aside, overwrite: true);
                 _loadProblem = "The chat history of this workspace was damaged and starts fresh. The old file was kept: " + aside;
             }
@@ -326,6 +346,7 @@ namespace CodeAstrogator.Services
                 if (Find(record.Id) == null)
                     _sessions.Add(record);
             }
+            TakeSavedStateOf(other);
             return true;
         }
 
@@ -351,45 +372,258 @@ namespace CodeAstrogator.Services
             SavedOpenIds = other.SavedOpenIds;
             SavedActiveId = other.SavedActiveId;
             ActiveOpenId = null;
+            _goneElsewhere.Clear();
+            _outside = new OutsideChanges();
+            TakeSavedStateOf(other);
         }
 
-        /// <summary>Writes all chats with messages. Call under the store lock. False when nothing was written — a chat that is
-        /// about to be removed elsewhere (archive) must stay there then.</summary>
+        // ── several windows ───────────────────────────────────────────────────
+        // The extension and the app share these files, and each window holds all chats of its workspace. So nobody may write
+        // just what it holds: a save first takes over what others have saved, chat by chat. What changed here and there is
+        // found by comparing with what the file held when this store last read or wrote it.
+
+        private Dictionary<string, string> _saved = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase); // id → fingerprint
+        private string? _savedStamp;
+        private string? _savedStrip;
+
+        /// <summary>Chats of this window's strip that another window has archived or deleted: they stay on screen, but are not
+        /// written again unless something new happens in them here.</summary>
+        private readonly HashSet<SessionRecord> _goneElsewhere = new HashSet<SessionRecord>();
+        private OutsideChanges _outside = new OutsideChanges();
+
+        /// <summary>What <see cref="TakeOver"/> found.</summary>
+        internal sealed class OutsideChanges
+        {
+            public List<SessionRecord> Updated { get; } = new List<SessionRecord>();
+            /// <summary>In this window's strip, but archived or deleted in another one.</summary>
+            public List<SessionRecord> Gone { get; } = new List<SessionRecord>();
+            /// <summary>The list of chats is a different one.</summary>
+            public bool List { get; set; }
+            /// <summary>The other window runs a version up to 2.0.2, which overwrites what others save.</summary>
+            public bool ByOldVersion { get; set; }
+            public bool Any => List || ByOldVersion || Updated.Count + Gone.Count > 0;
+        }
+
+        /// <summary>A turn or a remote session runs in this chat here: nothing from outside touches it.</summary>
+        public Func<SessionRecord, bool> IsWorking { get; set; } = _ => false;
+
+        /// <summary>What other windows have changed since the last call (found by <see cref="TakeOver"/> or a save).</summary>
+        public OutsideChanges TakeOutsideChanges()
+        {
+            var changes = _outside;
+            _outside = new OutsideChanges();
+            return changes;
+        }
+
+        /// <summary>Another window has written the file since. Cheap; no lock needed.</summary>
+        public bool ChangedElsewhere
+        {
+            get
+            {
+                var path = _path;
+                return path != null && !_unread && StampOf(path) is { } stamp && stamp != _savedStamp;
+            }
+        }
+
+        /// <summary>Takes over what other windows have saved. Call under the store lock.</summary>
+        public void TakeOver()
+        {
+            if (_path == null || _unread)
+                return;
+            using (DataLock.Take())
+            {
+                var stamp = StampOf(_path);
+                if (stamp == null || stamp == _savedStamp)
+                    return; // no file: nothing to learn from that, the next save writes everything
+                JObject root;
+                try
+                {
+                    root = NdjsonParser.ParseJson(AtomicFile.ReadAllText(_path));
+                }
+                catch
+                {
+                    return; // the next save replaces a damaged file — with everything this window knows
+                }
+                Merge(root);
+                _savedStamp = stamp;
+                _savedStrip = null;
+            }
+        }
+
+        private void Merge(JObject root)
+        {
+            var byOldVersion = (root.Value<int?>("format") ?? 1) < Format;
+            var now = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var added = false;
+            foreach (var theirs in (root["sessions"] as JArray ?? new JArray()).OfType<JObject>().Select(SessionRecord.FromJson))
+            {
+                var print = Fingerprint(theirs);
+                now[theirs.Id] = print;
+                _goneElsewhere.RemoveWhere(x => string.Equals(x.Id, theirs.Id, StringComparison.OrdinalIgnoreCase)); // back again
+                _saved.TryGetValue(theirs.Id, out var before);
+                if (print == before)
+                    continue; // as it was: what this window did with it since counts
+                var ours = Find(theirs.Id) ?? RenamedTo(theirs);
+                if (ours == null)
+                {
+                    _sessions.Add(theirs);
+                    added = true;
+                }
+                else if (!IsWorking(ours))
+                {
+                    var own = Fingerprint(ours);
+                    var isNewer = theirs.UpdatedAtUtc > ours.UpdatedAtUtc;
+                    // an old version also puts back what it read long ago; else the side that did something wins
+                    if (own != print && (isNewer || (!byOldVersion && (own == before || !_saved.ContainsKey(ours.Id)))))
+                    {
+                        ours.TakeFrom(theirs, withMode: !_open.Contains(ours));
+                        _goneElsewhere.Remove(ours);
+                        _outside.Updated.Add(ours);
+                        _outside.List = true;
+                    }
+                }
+            }
+
+            foreach (var ours in _sessions.ToList())
+            {
+                if (now.ContainsKey(ours.Id) || !_saved.TryGetValue(ours.Id, out var before)
+                    || byOldVersion // it did not delete the chat, it just does not know it
+                    || IsWorking(ours) || Fingerprint(ours) != before)
+                    continue;
+                if (_open.Contains(ours))
+                {
+                    now[ours.Id] = before;
+                    if (_goneElsewhere.Add(ours))
+                        _outside.Gone.Add(ours);
+                }
+                else
+                {
+                    _sessions.Remove(ours);
+                }
+                _outside.List = true;
+            }
+
+            _saved = now;
+            _outside.List |= added;
+            _outside.ByOldVersion |= byOldVersion;
+            if (added)
+                ResolveDuplicates(); // archived here, continued there
+        }
+
+        /// <summary>A new chat has its own id until Claude Code has given it one. The other window's version of a chat that is
+        /// here under the old one: recognized by its first message.</summary>
+        private SessionRecord? RenamedTo(SessionRecord theirs)
+        {
+            var first = theirs.Messages.FirstOrDefault()?.Value<string>("id");
+            if (string.IsNullOrEmpty(first))
+                return null;
+            return _sessions.FirstOrDefault(x => !x.HasCliSession && x.Messages.FirstOrDefault()?.Value<string>("id") == first);
+        }
+
+        private static string? StampOf(string path)
+        {
+            var file = new FileInfo(path);
+            return file.Exists ? file.LastWriteTimeUtc.Ticks + ":" + file.Length : null;
+        }
+
+        /// <summary>The chat as a short text that changes with everything that is saved of it (except its mode: that belongs to
+        /// the strip).</summary>
+        private static string Fingerprint(SessionRecord record)
+        {
+            using var sha = SHA1.Create();
+            return Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(
+                record.ToJson(withMode: false).ToString(Newtonsoft.Json.Formatting.None))));
+        }
+
+        /// <summary>The chats are what the file holds now.</summary>
+        private void RememberSaved(string? stamp)
+        {
+            _saved.Clear();
+            foreach (var record in _sessions.Where(s => s.Messages.Count > 0))
+                _saved[record.Id] = Fingerprint(record);
+            _savedStamp = stamp;
+        }
+
+        private void TakeSavedStateOf(SessionHistoryStore other)
+        {
+            _saved = other._saved;
+            _savedStamp = other._savedStamp;
+            _savedStrip = null;
+        }
+
+        /// <summary>Writes all chats with messages, together with what other windows have saved meanwhile. Call under the store
+        /// lock. False when nothing was written — a chat that is about to be removed elsewhere (archive) must stay there
+        /// then.</summary>
         public bool Save()
         {
             if (_path == null)
                 return false;
             try
             {
-                if (_unread && !TryRecoverUnreadFile())
-                    return false;
-                // the strip (only chats with messages — an empty one has nothing to restore)
-                var open = _open.Where(s => s.Messages.Count > 0).Select(s => s.Id).ToList();
-                var active = ActiveOpenId;
-                var asRead = !StripRestored && open.Count == 0;
-                if (asRead)
-                {
-                    open = SavedOpenIds.Where(id => Find(id) != null).ToList();
-                    active = SavedActiveId;
-                }
-                var root = new JObject
-                {
-                    ["format"] = asRead && IsFromOlderVersion ? 1 : Format,
-                    ["sessions"] = new JArray(Enumerate().Select(s =>
-                        s.ToJson(withMode: open.Contains(s.Id, StringComparer.OrdinalIgnoreCase)))),
-                    ["openTabs"] = new JArray(open),
-                };
-                if (active != null && open.Contains(active))
-                    root["activeTab"] = active;
-
-                lock (FileLock)
-                    AtomicFile.WriteAllText(_path, root.ToString());
-                return true;
+                using (DataLock.Take())
+                    return SaveMerged(_path);
             }
             catch
             {
                 return false; // persistence is best-effort
             }
+        }
+
+        private bool SaveMerged(string path)
+        {
+            if (_unread && !TryRecoverUnreadFile())
+                return false;
+            TakeOver();
+
+            // the strip (only chats with messages — an empty one has nothing to restore)
+            var open = _open.Where(s => s.Messages.Count > 0 && !IsGone(s)).Select(s => s.Id).ToList();
+            var active = ActiveOpenId;
+            var asRead = !StripRestored && open.Count == 0;
+            if (asRead)
+            {
+                open = SavedOpenIds.Where(id => Find(id) != null).ToList();
+                active = SavedActiveId;
+            }
+            if (active != null && !open.Contains(active))
+                active = null;
+
+            var chats = Enumerate().Where(s => !IsGone(s)).ToList();
+            var prints = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var chat in chats)
+                prints[chat.Id] = Fingerprint(chat);
+            foreach (var gone in _goneElsewhere) // still "was in the file", so that it is not taken for a new chat
+                prints[gone.Id] = _saved.TryGetValue(gone.Id, out var before) ? before : "";
+            var format = asRead && IsFromOlderVersion ? 1 : Format;
+            var strip = format + "|" + active + "|" + string.Join("|", _open.Where(s => open.Contains(s.Id))
+                .Select(s => s.Id + s.Mode?.ToString(Newtonsoft.Json.Formatting.None)));
+            if (strip == _savedStrip && File.Exists(path) && prints.Count == _saved.Count
+                && prints.All(x => _saved.TryGetValue(x.Key, out var saved) && saved == x.Value))
+                return true; // nothing new: don't make the other windows read it again
+
+            var root = new JObject
+            {
+                ["format"] = format,
+                ["sessions"] = new JArray(chats.Select(s => s.ToJson(withMode: open.Contains(s.Id, StringComparer.OrdinalIgnoreCase)))),
+                ["openTabs"] = new JArray(open),
+            };
+            if (active != null)
+                root["activeTab"] = active;
+            AtomicFile.WriteAllText(path, root.ToString());
+            _saved = prints;
+            _savedStamp = StampOf(path);
+            _savedStrip = strip;
+            return true;
+        }
+
+        /// <summary>Gone in another window, and nothing new happened here since (then it is a chat like any other again).</summary>
+        private bool IsGone(SessionRecord record)
+        {
+            if (!_goneElsewhere.Contains(record))
+                return false;
+            if (_saved.TryGetValue(record.Id, out var before) && Fingerprint(record) == before)
+                return true;
+            _goneElsewhere.Remove(record);
+            return false;
         }
 
         private static string HashKey(string value)
@@ -432,8 +666,11 @@ namespace CodeAstrogator.Services
         public void Close(SessionRecord record)
         {
             _open.Remove(record);
-            if (record.Messages.Count == 0)
+            if (record.Messages.Count == 0 || IsGone(record)) // not shown any more: gone here, too
+            {
                 _sessions.Remove(record);
+                _goneElsewhere.Remove(record);
+            }
         }
 
         /// <summary>The strip's order changed (new chat at the far left, drag &amp; drop).</summary>
@@ -481,10 +718,16 @@ namespace CodeAstrogator.Services
                     return null;
                 _sessions.Add(record);
             }
-            if (Save())
-                Archive?.Remove(id);
+            using (DataLock.Take()) // at once: another window must not find it in both places, or in none
+            {
+                if (Save())
+                    Archive?.Remove(id);
+            }
             return record;
         }
+
+        /// <summary>Adds a whole chat from another history file.</summary>
+        public void Import(SessionRecord record) => _sessions.Add(record);
 
         /// <summary>
         /// Inserts or replaces a session imported from the CLI's own store (remote

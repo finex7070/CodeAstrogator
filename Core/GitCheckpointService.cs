@@ -1472,7 +1472,7 @@ namespace CodeAstrogator.Core
         {
             using (var gate = await LockRepoAsync(GetRepoDir(solutionDir)).ConfigureAwait(false))
                 return gate == null
-                    ? new RestoreResult { Error = "Another " + AppInfo.HostName + " is using this workspace's checkpoints — nothing was changed. Try again in a moment." }
+                    ? new RestoreResult { Error = "Another window is using this workspace's checkpoints — nothing was changed. Try again in a moment." }
                     : await RestoreCoreAsync(solutionDir, sha, paths, safetyRefName, exact).ConfigureAwait(false);
         }
 

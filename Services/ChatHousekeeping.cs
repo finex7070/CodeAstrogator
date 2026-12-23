@@ -32,6 +32,8 @@ namespace CodeAstrogator.Services
         public static Result Run(SessionHistoryStore history, CliTranscripts? cli, string? projectDirectory,
             int archiveAfterDays, int deleteAfterDays, DateTime nowUtc, bool knownElsewhere = false)
         {
+            using var moves = DataLock.Take(); // moving and saving at once — other windows use the same files
+            history.TakeOver();
             var result = new Result();
             var chats = history.Enumerate().ToList();
             var archived = history.Archive?.List() ?? Array.Empty<ArchivedChat>();
@@ -139,7 +141,7 @@ namespace CodeAstrogator.Services
                 try
                 {
                     // the panel may be loading or saving this very file
-                    lock (SessionHistoryStore.FileLock)
+                    using (DataLock.Take())
                     {
                         var history = SessionHistoryStore.LoadFrom(path);
                         if (history.IsFromOlderVersion)

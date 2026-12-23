@@ -1,10 +1,11 @@
 using System;
 using System.Threading;
+using CodeAstrogator.Core;
 
 namespace CodeAstrogator.Standalone
 {
     /// <summary>
-    /// One window per folder: two on the same folder would save the same chat history over each other. The window that
+    /// One app window per folder: opening a folder that has a window already brings that window to the front. The window that
     /// has the folder waits on a named event; whoever wants to open it again signals that event instead.
     /// </summary>
     internal sealed class FolderClaim : IDisposable
@@ -18,17 +19,19 @@ namespace CodeAstrogator.Standalone
             _wait = ThreadPool.RegisterWaitForSingleObject(signal, (_, _) => onActivate(), null, Timeout.Infinite, executeOnlyOnce: false);
         }
 
-        /// <summary>Null when another window has the folder.</summary>
-        /// <param name="callOther">Ask that window to come to the front.</param>
+        /// <summary>Null when another window has the folder; that one then comes to the front.</summary>
         /// <param name="onActivate">Someone else wants this folder (thread pool).</param>
-        public static FolderClaim? TryTake(string folder, bool callOther, Action onActivate)
+        public static FolderClaim? TryTake(string folder, Action onActivate)
         {
+#if DEBUG
+            if (!AppInfo.IsApp)
+                folder += "?vs"; // see Program: Visual Studio does not take part in this
+#endif
             var signal = new EventWaitHandle(false, EventResetMode.AutoReset,
                 @"Local\CodeAstrogator.Folder." + StableHash.Of(folder), out var isNew);
             if (isNew)
                 return new FolderClaim(signal, onActivate);
-            if (callOther)
-                signal.Set();
+            signal.Set();
             signal.Dispose();
             return null;
         }

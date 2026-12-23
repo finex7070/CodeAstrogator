@@ -1,16 +1,18 @@
 using System;
 using System.IO;
 using System.Threading;
-using CodeAstrogator.Services;
+using CodeAstrogator.Core;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
-namespace CodeAstrogator.Standalone
+namespace CodeAstrogator.Services
 {
-    /// <summary>The app's settings as one JSON file. Several windows (processes) share it: a write takes a named lock,
-    /// reads the file again and replaces it as a whole.</summary>
+    /// <summary>The settings as one JSON file, shared by the extension and the app. Several windows (processes) use it at
+    /// once: a write takes a named lock, reads the file again and replaces it as a whole.</summary>
     internal sealed class JsonSettingsBackend : ISettingsBackend
     {
+        public static string DefaultFile => Path.Combine(AppInfo.DataDir, "settings.json");
+
         private readonly string _file;
         private readonly string _lockName;
         private JObject _values = new JObject();
@@ -19,11 +21,13 @@ namespace CodeAstrogator.Standalone
         public JsonSettingsBackend(string file)
         {
             _file = file;
-            _lockName = @"Local\CodeAstrogator.Settings." + StableHash.Of(file);
+            _lockName = "Settings." + StableHash.Of(file);
         }
 
         /// <summary>A damaged file is put aside as <c>*.damaged</c> and reported (once — the next read finds none).</summary>
         public void Refresh() => Locked(Load);
+
+        public long Stamp => File.Exists(_file) ? File.GetLastWriteTimeUtc(_file).Ticks : 0;
 
         private void Load()
         {
@@ -32,7 +36,7 @@ namespace CodeAstrogator.Standalone
                 return;
             try
             {
-                _values = JObject.Parse(File.ReadAllText(_file));
+                _values = JObject.Parse(AtomicFile.ReadAllText(_file));
             }
             catch (JsonException ex)
             {
@@ -49,18 +53,12 @@ namespace CodeAstrogator.Standalone
             write();
             if (!_changed)
                 return;
-            Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
-            var temp = _file + ".new";
-            File.WriteAllText(temp, _values.ToString(Formatting.Indented));
-            if (File.Exists(_file))
-                File.Replace(temp, _file, null);
-            else
-                File.Move(temp, _file);
+            AtomicFile.WriteAllText(_file, _values.ToString(Formatting.Indented));
         });
 
         private void Locked(Action action)
         {
-            using var mutex = new Mutex(false, _lockName);
+            using var mutex = SharedHandles.OpenMutex(_lockName);
             var owned = false;
             try
             {

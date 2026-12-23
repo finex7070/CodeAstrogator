@@ -248,7 +248,7 @@ each skill may do, and add, check or reject MCP servers, all through the officia
 Code Astrogator is also available as a **standalone Windows app**: the same chat in its own window, for any project
 folder. Get the installer or the portable version from the
 [latest release](https://github.com/finex7070/CodeAstrogator/releases/latest). Inline review in the code editor is only
-part of the extension. You can use both side by side.
+part of the extension. You can use both side by side: they share your chats and settings.
 
 ## Getting started
 

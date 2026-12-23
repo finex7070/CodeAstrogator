@@ -69,14 +69,15 @@ Implementierungen: `Services/VsChatHost` (Extension) und `Standalone/StandaloneH
 `Services/Vs*.cs`, `Editor/`, `ToolWindows/ClaudeChatWindow.cs` und im Package — sonst baut die App nicht mehr.
 Datenordner immer über `Core/AppInfo.DataDir`.
 `WebUI/` (single-page, dependency-frei, §3-Nachrichten-Kontrakt) ↔ `Bridge/WebViewBridge.cs`
-(Kontrakt host-seitig, UI-Thread-Marshaling, alles was die Chats teilen; **`Bridge/ChatPlaces.cs`** = Leiste/Verlauf/Archiv) + **`Bridge/ChatSession.cs`**
+(Kontrakt host-seitig, UI-Thread-Marshaling, alles was die Chats teilen; **`Bridge/ChatPlaces.cs`** = Leiste/Verlauf/Archiv,
+**`Bridge/ChatSharing.cs`** = dieselben Chats in mehreren Fenstern) + **`Bridge/ChatSession.cs`**
 (ein Chat der Header-Leiste, bis zu 10; Nachrichten tragen `tab` — s. NOTES „Chat tabs"; ausgelagert und ohne VS testbar:
 **`Bridge/RemoteControl.cs`** und **`Core/EditReview/TurnReviews.cs`**) → `Core/` (UI-frei + getestet: NdjsonParser,
 ClaudeSessionService, ClaudeCliProcessHost, **ModelCatalog + ClaudeModelCatalog** (Modell-Liste),
 **McpPermissionBridge** (`IPermissionBridge`, in-process MCP-Server; bietet dem Modell außerdem
 `show_path`/`show_image` an — **DisplayTools**, s. NOTES „Claude shows a path or an image"), UsageClient, FileLister,
 RemoteControlHost, CliSessionReader) — daneben `Services/`
-(Theme, Session-Persistenz, **`AstrogatorSettingsStore`** = WritableSettingsStore-Wrapper),
+(Theme, Session-Persistenz, **`AstrogatorSettingsStore`** = Einstellungen in `settings.json`),
 `Options/` (`AstrogatorOptions`-Snapshot), `ToolWindows/` (WebView2-Pane +
 **`AstrogatorSettingsWindow`** = gehostetes Settings-Fenster via Zahnrad → „Advanced options…").
 
@@ -98,10 +99,14 @@ RemoteControlHost, CliSessionReader) — daneben `Services/`
 ## Stolperfallen
 - **Velopack-Paket-ID `CodeAstrogatorApp` nie ändern:** Sie ist der Installationsordner unter `%LocalAppData%`, den die
   Deinstallation komplett löscht — mit `CodeAstrogator` wären die Daten der Extension weg.
+- **Ein Datenordner für Extension und App (`%LocalAppData%\CodeAstrogator`, s. NOTES „One data folder“):** Den Verlauf nie einfach
+  überschreiben — `SessionHistoryStore.Save` übernimmt vorher, was andere Fenster gespeichert haben; jeder Zugriff auf gemeinsame
+  Dateien unter `DataLock`. Bevor in einem Chat gearbeitet wird: `ClaimChat`. Tests nur in Temp-Ordnern bzw. mit `CODEASTROGATOR_DATA`.
 - Nach UI-Änderungen VSIX neu bauen UND neu installieren (WebUI liegt in der VSIX).
 - `session.init` (host→web) leert die Transcript-Ansicht — immer VOR `transcript.load` senden.
 - `--resume`-Session-IDs nur bei `num_turns > 0` übernehmen (sonst „No conversation found").
-- Settings: lesen/schreiben über `AstrogatorSettingsStore` (Extension: klassischer **WritableSettingsStore**, App: JSON-Datei).
+- Settings: lesen/schreiben über `AstrogatorSettingsStore` (eine `settings.json` für Extension und App;
+  der alte **WritableSettingsStore** wird nur noch einmal importiert, `SettingsImport`).
   Die Unified-Settings-In-Proc-API (`VisualStudioExtensibility`) wurde entfernt — der Dienst
   wird in VS 2026 NICHT proffered (s. NOTES „Settings"). Settings-UI = `AstrogatorSettingsWindow`.
 - Defender-Fehlalarm auf `~/.claude/projects/**.jsonl` (Konversations-Logs, kein Code) ist

@@ -4,6 +4,19 @@ All notable changes to Code Astrogator are documented in this file.
 
 ---
 
+## [2.0.3] – 2026-12-23
+
+### Added
+- **The same chats in Visual Studio and in the app.** Extension and app now share chats, archive, checkpoints and settings. Open the folder of your solution in the app and go on where you left off, or the other way round. With both open, each shows what the other has done after about two seconds.
+
+### Changed
+- **The app always starts with its start page**, where you choose a folder. "Change workspace…" in the gear menu (Ctrl+O) brings you back there; it replaces "Open folder…". Esc or "Back" returns to the chat.
+- **One window works in a chat at a time.** While Claude is working in a chat, other windows show it with a note and cannot send. What you write there stays in the input.
+- **Your existing chats and settings are taken over.** The app's chats move to the shared folder on its first start; the old folder stays as a backup for 30 days. If a setting differs, the one from Visual Studio counts. Please update both programs: an older version overwrites what the other one saves.
+
+### Fixed
+- Two Visual Studio windows with the same solution no longer overwrite each other's chats.
+
 ## [2.0.2] – 2026-12-23
 
 ### Added
