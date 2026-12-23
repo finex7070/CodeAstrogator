@@ -8,7 +8,9 @@
 # After that the extension also goes to the Visual Studio Marketplace, with vs-publish.json and marketplace-overview.md
 # as its store page. No secret is involved: the Marketplace trusts this workflow through a "Trusted Publishing" policy
 # (marketplace.visualstudio.com/manage, publisher CodeAstrogator; repository finex7070/CodeAstrogator, workflow
-# release.yml). If only that job fails, fix the cause and use "Re-run failed jobs": the GitHub release stays as it is.
+# release.yml). If only that job fails, the GitHub release stays as it is. Cause outside the repository: "Re-run failed
+# jobs". Cause in the files: fix it on main, then "Run workflow" on main with the Marketplace box ticked — that builds main
+# and uploads only to the Marketplace.
 #
 # A push that changes this file (any branch) and a manual start run the same builds and tests, without a release.
 name: Release
@@ -19,6 +21,11 @@ on:
     branches: ['**']
     paths: ['.github/workflows/release.yml'] # not evaluated for tags
   workflow_dispatch:
+    inputs:
+      marketplace:
+        description: Upload the extension to the Visual Studio Marketplace (only on main, to repeat a failed upload)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -47,6 +54,11 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           awk -v v="$version" 'index($0, "## [") == 1 { on = index($0, "## [" v "]") == 1; next } on' CHANGELOG.md > notes.md
           grep -q '[^[:space:]]' notes.md || { echo "::error::CHANGELOG.md has no section for $version"; exit 1; }
+      - name: The Marketplace accepts the tags # it would only complain after the release is out
+        run: |
+          tags=$(grep -oP '<Tags>\K[^<]+' source.extension.vsixmanifest)
+          case "$tags" in *,*) echo "::error::Separate <Tags> with semicolons, a comma list counts as one tag"; exit 1;; esac
+          if tr ';' '\n' <<< "$tags" | grep -E '.{51}'; then echo "::error::A tag has at most 50 characters"; exit 1; fi
       - name: The tag fits the version and is on main
         if: github.ref_type == 'tag'
         env:
@@ -138,7 +150,11 @@ jobs:
           gh release edit "$TAG" --draft=false --latest
 
   marketplace:
-    needs: release
+    needs: [extension, release]
+    # after a release, or on its own when started by hand (the release job is skipped then)
+    if: >-
+      !cancelled() && needs.extension.result == 'success' &&
+      (needs.release.result == 'success' || (inputs.marketplace && github.ref == 'refs/heads/main'))
     runs-on: windows-2025-vs2026
     permissions:
       contents: read

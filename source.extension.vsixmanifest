@@ -9,7 +9,7 @@
         <Description xml:space="preserve">Claude Code in a real chat UI, not a terminal. Review Claude's edits inline in the editor and accept or reject each hunk, approve commands with a click, rewind any prompt with checkpoints, and continue from your phone. Subscription or API key.</Description>
         <Icon>Resources\icon-90.png</Icon>
         <PreviewImage>Resources\preview-200.png</PreviewImage>
-        <Tags>claude, claude code, anthropic, ai, agent, chat, code review, inline diff, checkpoints, rewind, remote control, code assistant, copilot alternative, visual studio 2026</Tags>
+        <Tags>agentic;ai;ai agent;assistant;claude;claude code;code assistant;coding agent</Tags>
     </Metadata>
     <Installation>
         <InstallationTarget Id="Microsoft.VisualStudio.Community" Version="[17.14, )">
