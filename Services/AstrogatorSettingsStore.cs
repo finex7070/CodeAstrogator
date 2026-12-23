@@ -55,6 +55,7 @@ namespace CodeAstrogator.Services
                 ColorBlindDiffs = GetBool(nameof(AstrogatorOptions.ColorBlindDiffs), d.ColorBlindDiffs),
                 ShowMessageTimestamps = GetBool(nameof(AstrogatorOptions.ShowMessageTimestamps), d.ShowMessageTimestamps),
                 ShowRocketStage = GetBool(nameof(AstrogatorOptions.ShowRocketStage), d.ShowRocketStage),
+                SeasonalEvents = GetBool(nameof(AstrogatorOptions.SeasonalEvents), d.SeasonalEvents),
                 BubbleIntensity = AstrogatorOptions.NormalizeBubbleIntensity(GetString(nameof(AstrogatorOptions.BubbleIntensity), d.BubbleIntensity)),
                 // font ids are validated where they are used (they depend on CustomFonts)
                 ChatFont = GetString(nameof(AstrogatorOptions.ChatFont), d.ChatFont),
@@ -185,6 +186,7 @@ namespace CodeAstrogator.Services
             [nameof(AstrogatorOptions.ColorBlindDiffs)] = o.ColorBlindDiffs,
             [nameof(AstrogatorOptions.ShowMessageTimestamps)] = o.ShowMessageTimestamps,
             [nameof(AstrogatorOptions.ShowRocketStage)] = o.ShowRocketStage,
+            [nameof(AstrogatorOptions.SeasonalEvents)] = o.SeasonalEvents,
             [nameof(AstrogatorOptions.BubbleIntensity)] = AstrogatorOptions.NormalizeBubbleIntensity(o.BubbleIntensity),
             [nameof(AstrogatorOptions.ChatFont)] = o.ChatFont ?? AstrogatorOptions.DefaultFont,
             [nameof(AstrogatorOptions.ChatFontScale)] = AstrogatorOptions.ClampFontScale(o.ChatFontScale),

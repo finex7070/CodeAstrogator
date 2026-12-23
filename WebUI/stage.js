@@ -1,7 +1,8 @@
 /* The stage above the composer: the rocket and the Code Astrogator (see NOTES "Rocket stage").
    Nothing runs → landed on the composer's border, the astronaut beside it. A turn runs → he jumps behind the rocket, shows up in
    its window and flies. A question is open → he looks puzzled. Afterwards the rocket lands and he jumps out again.
-   app.js only reports the state of the chat on screen (set); everything that moves lives here and in app.css (.stage). */
+   app.js only reports the state of the chat on screen (set); everything that moves lives here and in app.css (.stage).
+   On certain days it is decorated (seasons.js); on all others nothing here differs. */
 (() => {
   "use strict";
   const SVG = "http://www.w3.org/2000/svg";
@@ -40,7 +41,7 @@
   };
 
   function create(root, opts) {
-    const cfg = opts.config || {};
+    const cfg = opts.config || {}, seasons = window.AstroSeasons;
     const phrases = {
       work: list(cfg.workingPhrases, ["Working…"]),
       idle: list(cfg.idlePhrases, ["Where to next, captain?"]),
@@ -57,6 +58,7 @@
     art.setAttribute("aria-hidden", "true");
     const sky = div("sg-sky", art);
     ["sg-stars far", "sg-stars mid", "sg-stars near", "sg-planet", "sg-meteor"].forEach((c) => div(c, sky));
+    const deco = div("sg-deco", art); // empty outside the seasonal events
     const astro = div("sg-astro", art);
     div("sg-part sg-body", astro);
     const head = div("sg-part sg-head", astro);
@@ -87,22 +89,72 @@
     let chat = null, status = "idle"; // what app.js reported: idle | work | ask | error
     let pos = 0, goal = 0;            // 0 beside the rocket · 1 aboard, on the ground · 2 in the air
     let step = 0, landing = 0, talk = 0, act = 0, swap = 0; // timers
-    let said = 0, last = {};
+    let said = 0, last = "";
+    let season = "", fest = null, show = 0, dressed = [], festive = true; // seasonal event
     let wanted = true;
 
     const still = () => calm.matches || document.hidden || root.classList.contains("plain");
-    const mark = () => { root.dataset.pos = pos; root.dataset.aboard = pos > 0 || goal > 0 ? "1" : "0"; };
+    const mark = () => {
+      const moved = root.dataset.pos !== String(pos);
+      root.dataset.pos = pos; root.dataset.aboard = pos > 0 || goal > 0 ? "1" : "0";
+      if (moved) nextShow(true);
+    };
+
+    // ── seasonal events (seasons.js) ──
+    /** Puts today's decoration up or takes it down; checked with every new line, so it also changes in an open panel. */
+    function dress() {
+      const id = seasons && festive && wanted ? seasons.current() : "";
+      if (id === season) return;
+      season = id; fest = id ? seasons.list[id] : null;
+      dressed.forEach((el) => el.remove());
+      dressed = []; clearGuests();
+      if (!fest) { delete root.dataset.season; clearTimeout(show); return; }
+      root.dataset.season = id;
+      const put = (cls, view, inner, parent) => { const el = draw(cls, view, inner, parent); dressed.push(el); return el; };
+      put("sg-hat", "0 0 256 256", fest.hat, astro);
+      if (fest.prop) put("sg-prop", "0 0 256 256", fest.prop, astro);
+      put("sg-cap", "0 0 256 256", fest.hat, pilot);
+      ship.insertBefore(put("sg-trim", "0 0 60 84", fest.trim, ship), ship.querySelector(".sg-port"));
+      if (fest.planet) put("sg-moon", "0 0 42 38", fest.planet, sky.querySelector(".sg-planet"));
+      fest.items.forEach(([inner, view, w, x, cls]) => {
+        const el = document.createElement("div"), box = view.split(" ");
+        el.className = "sg-item " + cls; el.style.width = w + "px"; el.style.height = w * box[3] / box[2] + "px"; el.style.setProperty("--x", x - w / 2 + "px");
+        draw("", view, inner, el);
+        deco.appendChild(el); dressed.push(el);
+      });
+      nextShow(true);
+    }
+    function clearGuests() { root.querySelectorAll(".sg-guest").forEach((el) => el.remove()); }
+    function nextShow(soon) {
+      clearTimeout(show);
+      if (!fest) return;
+      const air = pos === 2, [min, max] = air ? fest.airEvery : fest.groundEvery;
+      show = setTimeout(() => {
+        if (!still() && !step && pos !== 1) perform(air ? fest.air : fest.ground);
+        nextShow();
+      }, 1000 * (soon ? 2 + Math.random() * 3 : min + Math.random() * (max - min)));
+    }
+    function perform(shows, n) {
+      let r = Math.random() * shows.reduce((sum, [share]) => sum + share, 0);
+      (n === undefined ? shows.find(([share]) => (r -= share) <= 0) || shows[0] : shows[n])[1]({ sky, deco, play, all, wave });
+    }
+    /** A line of the event now and then, among the usual ones. */
+    function linesFor(kind) {
+      const own = fest && cfg.seasonPhrases && cfg.seasonPhrases[season] ? list(cfg.seasonPhrases[season][kind], []) : [];
+      return own.length && Math.random() < (kind === "work" ? 0.35 : 0.5) ? own : phrases[kind];
+    }
 
     function say(kind, atOnce) {
-      const all = phrases[kind];
-      let i;
-      do { i = Math.floor(Math.random() * all.length); } while (all.length > 1 && i === last[kind]);
-      last[kind] = i;
+      dress();
+      const lines = linesFor(kind);
+      let text;
+      do { text = lines[Math.floor(Math.random() * lines.length)]; } while (lines.length > 1 && text === last);
+      last = text;
       said = Date.now();
       clearTimeout(swap);
-      const show = () => { line.textContent = bubble.title = all[i]; root.classList.remove("hush"); };
-      if (atOnce || still() || !line.textContent) show();
-      else { root.classList.add("hush"); swap = setTimeout(show, 150); }
+      const write = () => { line.textContent = bubble.title = text; root.classList.remove("hush"); };
+      if (atOnce || still() || !line.textContent) write();
+      else { root.classList.add("hush"); swap = setTimeout(write, 150); }
       clearTimeout(talk);
       if (status === "idle" || status === "error") talk = setTimeout(chatter, IDLE_PHRASE);
     }
@@ -142,6 +194,7 @@
     function place() {
       clearTimeout(step); step = 0;
       astro.getAnimations().forEach((a) => a.cancel());
+      clearGuests();
       root.classList.add("snap");
       delete root.dataset.move;
       pos = goal; mark();
@@ -155,8 +208,8 @@
     const blink = () => play(all(".sg-lids"), [{ opacity: 1 }, { opacity: 1 }], 140);
     const look = () => play(all(".sg-gaze"), [{ transform: "none" }, { transform: "translateX(-5px)", offset: .15 }, { transform: "translateX(-5px)", offset: .4 },
       { transform: "translateX(5px)", offset: .55 }, { transform: "translateX(5px)", offset: .85 }, { transform: "none" }], 2400);
-    const wave = () => play([arm], [0, -16, 12, -16, 12, -16, 0].map((d) => ({ transform: "rotate(" + d + "deg)" })), 1900);
-    const tilt = () => play([head], [{ transform: "none" }, { transform: "rotate(-5deg)", offset: .25 }, { transform: "rotate(-5deg)", offset: .75 }, { transform: "none" }], 1700);
+    const wave = () => play([arm, ...all(".sg-prop")], [0, -16, 12, -16, 12, -16, 0].map((d) => ({ transform: "rotate(" + d + "deg)" })), 1900);
+    const tilt = () => play([head, ...all(".sg-hat")], [{ transform: "none" }, { transform: "rotate(-5deg)", offset: .25 }, { transform: "rotate(-5deg)", offset: .75 }, { transform: "none" }], 1700);
     const bounce = () => play([astro], [{ transform: "none" }, { transform: "scale(1.05,.92)", offset: .2 }, { transform: "translateY(-9px)", offset: .5 },
       { transform: "scale(1.05,.94)", offset: .8 }, { transform: "none" }], 620);
     function fidget() {
@@ -200,10 +253,12 @@
       },
       /** New content in the chat → a new line. */
       news() { if (status === "work" && Date.now() - said > PHRASE_MIN) say("work"); },
-      show(on) { if (wanted !== on) { wanted = on; setPlain(); } },
+      show(on) { if (wanted !== on) { wanted = on; dress(); setPlain(); } },
+      /** Seasonal events on/off; what he is just saying may belong to one, so he says something new. */
+      seasons(on) { if (festive !== on) { festive = on; dress(); if (status === "idle" || status === "work") say(status, true); } },
       stopTitle(t) { stop.title = t; },
       // for the mock and for tests in the browser
-      acts: { wave, look, tilt, blink, bounce },
+      acts: { wave, look, tilt, blink, bounce, show: (n) => fest && perform(pos === 2 ? fest.air : fest.ground, n) },
     };
   }
 

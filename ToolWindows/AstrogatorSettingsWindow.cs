@@ -54,6 +54,7 @@ namespace CodeAstrogator.ToolWindows
         private readonly CheckBox _colorBlindDiffs;
         private readonly CheckBox _messageTimestamps;
         private readonly CheckBox _rocketStage;
+        private readonly CheckBox _seasonalEvents;
         private readonly ObservableCollection<string> _customFonts = new ObservableCollection<string>(); // file names
         private readonly ComboBox _uiFont;    // items: FontChoice
         private readonly ComboBox _uiScale;   // items: "0.7×" … "1.5×"
@@ -187,6 +188,9 @@ namespace CodeAstrogator.ToolWindows
                 new Thickness(0, 8, 0, 0));
             _rocketStage = MakeCheck("Show the rocket and the astronaut above the input (off = a plain line while Claude works)",
                 new Thickness(0, 8, 0, 0));
+            _seasonalEvents = MakeCheck("Seasonal decorations (Christmas, New Year, Easter, Halloween and a few other days)", new Thickness(20, 6, 0, 0));
+            _rocketStage.Checked += (_, __) => _seasonalEvents.IsEnabled = true;
+            _rocketStage.Unchecked += (_, __) => _seasonalEvents.IsEnabled = false;
             _restore = MakeCheck("Open the last chat when the chat window opens (off = start with a new one)", new Thickness(0, 8, 0, 0));
             _promptSuggestions = MakeCheck("Suggest the next prompt after each turn (shown as grey text in the empty input; Tab takes it over). Costs one extra, mostly cached request per turn", new Thickness(0, 8, 0, 0));
             _toasts = MakeCheck("Show a Windows notification when Claude finishes a turn or needs you (a permission prompt, a question, a plan to approve). Clicking it brings Visual Studio to the front", new Thickness(0, 8, 0, 0));
@@ -257,7 +261,8 @@ namespace CodeAstrogator.ToolWindows
                 Labeled("Message bubble tint:", _bubbleIntensity),
                 _colorBlindDiffs,
                 _messageTimestamps,
-                _rocketStage));
+                _rocketStage,
+                _seasonalEvents));
             left.Children.Add(Section("Fonts",
                 FontRow("UI", _uiFont, _uiScale),
                 FontRow("Code", _codeFont, _codeScale),
@@ -429,6 +434,8 @@ namespace CodeAstrogator.ToolWindows
             _colorBlindDiffs.IsChecked = o.ColorBlindDiffs;
             _messageTimestamps.IsChecked = o.ShowMessageTimestamps;
             _rocketStage.IsChecked = o.ShowRocketStage;
+            _seasonalEvents.IsChecked = o.SeasonalEvents;
+            _seasonalEvents.IsEnabled = o.ShowRocketStage;
             _customFonts.Clear();
             foreach (var font in o.CustomFonts ?? new List<string>())
             {
@@ -583,6 +590,7 @@ namespace CodeAstrogator.ToolWindows
                 ColorBlindDiffs = _colorBlindDiffs.IsChecked == true,
                 ShowMessageTimestamps = _messageTimestamps.IsChecked == true,
                 ShowRocketStage = _rocketStage.IsChecked == true,
+                SeasonalEvents = _seasonalEvents.IsChecked == true,
                 ChatFont = SelectedFontId(_uiFont),
                 ChatFontScale = SelectedScale(_uiScale),
                 CodeFont = SelectedFontId(_codeFont),
@@ -702,7 +710,7 @@ namespace CodeAstrogator.ToolWindows
             foreach (var combo in new[] { _userColor, _bubbleIntensity, _uiFont, _uiScale, _codeFont, _codeScale,
                          _archiveAfter, _deleteAfter, _pastedRetention, _checkpointRetention, _checkpointFilterMode })
                 combo.SelectionChanged += (_, __) => ScheduleApply();
-            foreach (var check in new[] { _colorBlindDiffs, _messageTimestamps, _rocketStage, _restore, _promptSuggestions, _toasts, _toastsInactiveOnly, _autoAdd, _includeLines,
+            foreach (var check in new[] { _colorBlindDiffs, _messageTimestamps, _rocketStage, _seasonalEvents, _restore, _promptSuggestions, _toasts, _toastsInactiveOnly, _autoAdd, _includeLines,
                          _activeFileDefault, _noticeFetch, _updateCheck, _autoUpdate, _modelCatalogFetch, _checkpoints })
             {
                 check.Checked += (_, __) => ScheduleApply();

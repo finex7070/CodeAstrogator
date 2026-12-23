@@ -980,7 +980,7 @@
       dark: { kw: "#859900", str: "#2aa198", num: "#d33682", com: "#586e75", fn: "#268bd2" },
       light: { kw: "#859900", str: "#2aa198", num: "#d33682", com: "#93a1a1", fn: "#268bd2" } },
   };
-  state.appearance = { syntaxTheme: "default", userColor: "", bubbleIntensity: "normal", colorBlindDiffs: false, showTimestamps: false, showStage: true };
+  state.appearance = { syntaxTheme: "default", userColor: "", bubbleIntensity: "normal", colorBlindDiffs: false, showTimestamps: false, showStage: true, seasonalEvents: true };
 
   function applyAppearance(m) {
     state.appearance = {
@@ -990,10 +990,12 @@
       colorBlindDiffs: !!m.colorBlindDiffs,
       showTimestamps: !!m.showTimestamps,
       showStage: m.showStage !== false,
+      seasonalEvents: m.seasonalEvents !== false,
     };
     const cl = document.documentElement.classList;
     cl.toggle("diffs-cb", state.appearance.colorBlindDiffs);
     stage.show(state.appearance.showStage);
+    stage.seasons(state.appearance.seasonalEvents);
     cl.toggle("show-timestamps", state.appearance.showTimestamps); // the .msg-time labels (settings window)
     ["off", "subtle", "strong"].forEach((b) => cl.toggle("bubbles-" + b, state.appearance.bubbleIntensity === b));
     applyThemeDependentColors();

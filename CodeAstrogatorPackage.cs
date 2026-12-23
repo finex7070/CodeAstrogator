@@ -401,6 +401,7 @@ namespace CodeAstrogator
             to.ColorBlindDiffs = from.ColorBlindDiffs;
             to.ShowMessageTimestamps = from.ShowMessageTimestamps;
             to.ShowRocketStage = from.ShowRocketStage;
+            to.SeasonalEvents = from.SeasonalEvents;
             to.BubbleIntensity = AstrogatorOptions.NormalizeBubbleIntensity(from.BubbleIntensity);
             to.CustomFonts = (from.CustomFonts ?? new List<string>()).Where(f => !string.IsNullOrWhiteSpace(f))
                 .Distinct(StringComparer.OrdinalIgnoreCase).ToList();

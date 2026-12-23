@@ -26,7 +26,7 @@ freigegeben, Prozess + stdin bleiben offen, der nächste Prompt geht in denselbe
 ```powershell
 & "C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe" CodeAstrogator.slnx /t:Restore,Build /p:Configuration=Release /m /v:m
 & "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\TestWindow\vstest.console.exe" CodeAstrogator.Tests\bin\Debug\net472\CodeAstrogator.Tests.dll
-node --check WebUI\app.js   # nach jeder JS-Änderung (analog für WebUI\stage.js und WebUI\qr.js)
+node --check WebUI\app.js   # nach jeder JS-Änderung (analog für WebUI\stage.js, WebUI\seasons.js und WebUI\qr.js)
 ```
 Install: VS schließen → `bin\Release\net472\CodeAstrogator.vsix` doppelklicken.
 UI isoliert testen: `WebUI\index.html` im Browser (Mock-Adapter simuliert komplette Turns).

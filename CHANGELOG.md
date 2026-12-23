@@ -4,6 +4,11 @@ All notable changes to Code Astrogator are documented in this file.
 
 ---
 
+## [2.0.1] – 2026-12-23
+
+### Added
+- **Seasonal events.** On some days the Code Astrogator decorates his launch pad, dresses up, meets special guests in the sky and has matching lines: at Christmas time, New Year, Easter, Halloween and a few other days. The rest of the year everything looks as before. Prefer it plain? Switch it off in the Advanced options under "Appearance".
+
 ## [2.0.0] – 2026-12-22
 
 ### Added

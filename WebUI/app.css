@@ -1511,6 +1511,40 @@ button:disabled { cursor: not-allowed; opacity: 0.6; }
 .sg-marks div { position: absolute; left: 17px; top: 0; transform: rotate(14deg); }
 .sg-marks div + div { left: -29px; top: 10px; font-size: 12px; transform: rotate(-14deg); }
 
+/* seasonal events (seasons.js): decoration on the border while landed, guests in the sky */
+.stage[data-season] { --ship: max(66px, 50% - 170px); --bat: #a98fd6; } /* room for the first piece left of the rocket */
+:root[data-theme="light"] .stage[data-season] { --bat: #4a3a63; }
+.sg-deco { position: absolute; inset: 0; clip-path: inset(0 -8px); transition: opacity 0.5s, visibility 0s; }
+.stage[data-pos="2"] .sg-deco { opacity: 0; visibility: hidden; transition: opacity 0.5s, visibility 0s 0.5s; }
+.sg-item { position: absolute; bottom: 0; left: calc(var(--ship) + var(--x)); transform-origin: 50% 100%; }
+.sg-item svg, .sg-hat, .sg-prop, .sg-cap, .sg-trim, .sg-moon { position: absolute; left: 0; top: 0; width: 100%; height: 100%; overflow: visible; }
+.sg-hat, .sg-prop { top: 1px; }
+.sg-hat { transform-origin: 50% 42%; }  /* like .sg-head */
+.sg-prop { transform-origin: 28% 51%; } /* like .sg-arm */
+.sg-cap { transform: translateY(5px); } /* its brim has to show in the window */
+.stage[data-pos="0"] .sg-cap { visibility: hidden; }
+.sg-guest { position: absolute; overflow: visible; }
+.sg-spark { transform-origin: 0 0; }
+.sg-boing { transform-box: fill-box; transform-origin: 50% 100%; }
+.sg-spin { transform-box: fill-box; transform-origin: 50% 50%; }
+/* April 1: the rocket stands on its nose until he is aboard, then flies backwards */
+.stage[data-season="april"][data-pos="0"] .sg-ship { transform: rotate(180deg); }
+.stage[data-season="april"] .sg-sky > * { animation-direction: reverse; }
+.stage[data-season="april"] .sg-cap { transform: none; } /* glasses, not a brim */
+.sg-planet:has(.sg-moon) { width: 26px; height: 24px; background: none; box-shadow: none; }
+@media (max-width: 479px) { .sg-item.w1 { display: none; } }
+@media (max-width: 599px) { .sg-item.w2 { display: none; } }
+@media (max-width: 719px) { .sg-item.w3 { display: none; } }
+.sg-snow {
+  inset: -188px -8px 0;
+  color: #fff;
+  background-size: 190px 94px;
+  background-image: radial-gradient(circle at 14px 12px, currentColor 1px, transparent 1.7px), radial-gradient(circle at 52px 58px, currentColor 1.4px, transparent 2.1px),
+    radial-gradient(circle at 88px 30px, currentColor 0.9px, transparent 1.6px), radial-gradient(circle at 121px 80px, currentColor 1.2px, transparent 1.9px),
+    radial-gradient(circle at 160px 44px, currentColor 1px, transparent 1.7px), radial-gradient(circle at 34px 86px, currentColor 0.8px, transparent 1.5px);
+}
+:root[data-theme="light"] .sg-snow { color: #8fb4d9; }
+
 /* what he says */
 .sg-bubble {
   position: absolute;
