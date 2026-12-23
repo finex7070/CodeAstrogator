@@ -73,13 +73,12 @@ namespace CodeAstrogator.Standalone
             {
                 case "folder.open":
                     var path = msg.Value<string>("path");
-                    action = window =>
-                    {
-                        if (string.IsNullOrEmpty(path))
-                            window.BrowseForFolder();
-                        else
-                            window.OpenFolder(path!);
-                    };
+                    if (string.IsNullOrEmpty(path))
+                        return true;
+                    action = window => window.OpenFolder(path!);
+                    break;
+                case "folder.change":
+                    action = window => window.ShowStartPage();
                     break;
                 case "folder.reveal":
                     action = window => window.ShowInExplorer();
@@ -92,7 +91,7 @@ namespace CodeAstrogator.Standalone
             }
             JoinableTaskFactory.RunAsync(async () =>
             {
-                // the folder dialog is modal: open it outside of the page's message handler (see options.open)
+                // may show a message box: outside of the page's message handler (see options.open)
                 await JoinableTaskFactory.SwitchToMainThreadAsync(alwaysYield: true);
                 if (_window != null)
                     action(_window);
@@ -179,6 +178,7 @@ namespace CodeAstrogator.Standalone
                 return;
             WindowsToastNotifier.BringToFront(new WindowInteropHelper(_window).Handle);
             _window.Activate();
+            _window.ShowChat();
         });
 
         private void OnUi(Action action) => JoinableTaskFactory.RunAsync(async () =>

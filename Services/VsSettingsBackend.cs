@@ -7,7 +7,8 @@ namespace CodeAstrogator.Services
 {
     /// <summary>The classic VS <see cref="WritableSettingsStore"/> (always available in-process, no preview API). Replaces
     /// the Unified Settings in-proc Extensibility API, whose <c>VisualStudioExtensibility</c> service is not proffered in
-    /// VS 2026 (see docs/NOTES.md).</summary>
+    /// VS 2026 (see docs/NOTES.md). Up to 2.0.2 the extension kept its settings here; now they are only brought over from
+    /// here once (<see cref="SettingsImport"/>) and stay as they were, for whoever goes back to an older version.</summary>
     internal sealed class VsSettingsBackend : ISettingsBackend
     {
         private const string Collection = "CodeAstrogator";
@@ -26,6 +27,8 @@ namespace CodeAstrogator.Services
             if (!_store.CollectionExists(Collection))
                 _store.CreateCollection(Collection);
         }
+
+        public long Stamp => 0;
 
         public void Refresh() { } // the store always answers with the saved value
 

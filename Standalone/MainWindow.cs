@@ -13,14 +13,15 @@ using Microsoft.Win32;
 
 namespace CodeAstrogator.Standalone
 {
-    /// <summary>The app's window: the chat, or the start page while no folder is open. Folders and new windows are in the
-    /// page's gear menu (<c>folder.*</c>, see <see cref="StandaloneHost.HandleFolderMessage"/>).</summary>
+    /// <summary>The app's window: the start page (always first, and for another folder), then the chat. Folders and new
+    /// windows are in the page's gear menu (<c>folder.*</c>, see <see cref="StandaloneHost.HandleFolderMessage"/>).</summary>
     internal sealed class MainWindow : Window
     {
         private const string AppName = "Code Astrogator";
 
         private readonly StandaloneHost _host;
-        private readonly ContentControl _content = new ContentControl { Focusable = false };
+        private readonly Grid _content = new Grid();
+        private UIElement? _startPage; // null: the chat is on screen, else it waits hidden behind it
         private ClaudeChatWindowControl? _chat;
         private FolderClaim? _claim;
 
@@ -40,29 +41,22 @@ namespace CodeAstrogator.Standalone
             // only on the start page; the chat page has the same shortcuts and gets the keys first
             AddShortcut(Key.O, ModifierKeys.Control, BrowseForFolder);
             AddShortcut(Key.N, ModifierKeys.Control | ModifierKeys.Shift, StartNewWindow);
+            AddShortcut(Key.Escape, ModifierKeys.None, ShowChat);
             ShowStartPage();
         }
 
         private void AddShortcut(Key key, ModifierKeys modifiers, Action action)
         {
             var command = new RoutedCommand();
-            CommandBindings.Add(new CommandBinding(command, (_, _) => action(), (_, e) => e.CanExecute = _chat == null));
+            CommandBindings.Add(new CommandBinding(command, (_, _) => action(), (_, e) => e.CanExecute = _startPage != null));
             InputBindings.Add(new KeyBinding(command, key, modifiers));
         }
 
         // ── folders ──────────────────────────────────────────────────────────
 
-        /// <summary>The folder of the last session; false (start page) when there is none any more or another window has
-        /// it.</summary>
-        public bool OpenLastFolder()
-        {
-            var last = AppState.Load().RecentFolders.FirstOrDefault();
-            return last != null && Directory.Exists(last) && OpenFolder(last, callOther: false);
-        }
-
         /// <summary>Shows the chats of a folder. False when it doesn't exist or is open in another window (which then
-        /// comes to the front, unless <paramref name="callOther"/> is false).</summary>
-        public bool OpenFolder(string folder, bool callOther = true)
+        /// comes to the front).</summary>
+        public bool OpenFolder(string folder)
         {
             try { folder = Path.GetFullPath(folder); }
             catch { /* reported below */ }
@@ -70,30 +64,33 @@ namespace CodeAstrogator.Standalone
             {
                 AppState.Change(s => s.RemoveRecent(folder));
                 MessageBox.Show("This folder does not exist:\n\n" + folder, AppName, MessageBoxButton.OK, MessageBoxImage.Warning);
-                if (_host.Folder == null)
-                    ShowStartPage();
+                if (_startPage != null)
+                    ShowStartPage(); // without it in the list
                 return false;
             }
             if (Path.GetPathRoot(folder) != folder)
                 folder = folder.TrimEnd('\\', '/');
             if (string.Equals(folder, _host.Folder, StringComparison.OrdinalIgnoreCase))
+            {
+                ShowChat();
                 return true;
+            }
 
-            var claim = FolderClaim.TryTake(folder, callOther, _host.ActivateChatWindow);
+            var claim = FolderClaim.TryTake(folder, _host.ActivateChatWindow);
             if (claim == null)
                 return false;
             _claim?.Dispose();
             _claim = claim;
 
             AppState.Change(s => s.AddRecent(folder));
-            Title = AppName + " - " + folder;
             _host.Folder = folder; // an open chat view switches to this folder's chats
             if (_chat == null)
             {
                 _chat = new ClaudeChatWindowControl();
-                _content.Content = _chat;
+                _content.Children.Add(_chat);
                 _chat.Initialize(_host);
             }
+            ShowChat();
             return true;
         }
 
@@ -114,11 +111,12 @@ namespace CodeAstrogator.Standalone
 
         /// <summary>Another window, on the start page.</summary>
         internal static void StartNewWindow() =>
-            Process.Start(new ProcessStartInfo(Environment.ProcessPath!, Program.NewWindowArgument) { UseShellExecute = false })?.Dispose();
+            Process.Start(new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false })?.Dispose();
 
         // ── start page ───────────────────────────────────────────────────────
 
-        private void ShowStartPage()
+        /// <summary>For another folder. The chat stays as it is behind it — a running turn goes on — until one is chosen.</summary>
+        internal void ShowStartPage()
         {
             var page = new StackPanel { MaxWidth = 460, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(24) };
 
@@ -142,6 +140,7 @@ namespace CodeAstrogator.Standalone
                 Content = "Open folder…", HorizontalAlignment = HorizontalAlignment.Center, Padding = new Thickness(20, 8, 20, 8),
             };
             open.IsDefault = true;
+            open.Loaded += (_, _) => open.Focus(); // the keyboard may still be in the hidden chat
             open.Click += (_, _) => BrowseForFolder();
             page.Children.Add(open);
 
@@ -163,7 +162,38 @@ namespace CodeAstrogator.Standalone
                 row.Click += (_, _) => OpenFolder(folder);
                 page.Children.Add(row);
             }
-            _content.Content = new ScrollViewer { Content = page, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false };
+            var start = new Grid();
+            start.Children.Add(new ScrollViewer { Content = page, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false });
+            if (_host.Folder != null)
+            {
+                var back = new Button
+                {
+                    Content = "← Back", ToolTip = "Back to " + _host.Folder + " (Esc)", Margin = new Thickness(12), Padding = new Thickness(12, 5, 12, 5),
+                    HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+                };
+                back.Click += (_, _) => ShowChat();
+                start.Children.Add(back);
+            }
+
+            if (_startPage != null)
+                _content.Children.Remove(_startPage);
+            if (_chat != null)
+                _chat.Visibility = Visibility.Collapsed; // the browser would cover the page
+            _startPage = start;
+            _content.Children.Add(start);
+            Title = AppName;
+        }
+
+        /// <summary>Leaves the start page, if a folder is open.</summary>
+        internal void ShowChat()
+        {
+            if (_chat == null || _startPage == null)
+                return;
+            _content.Children.Remove(_startPage);
+            _startPage = null;
+            _chat.Visibility = Visibility.Visible;
+            Title = AppName + " - " + _host.Folder;
+            _chat.FocusComposer();
         }
 
         protected override void OnSourceInitialized(EventArgs e)

@@ -26,7 +26,7 @@ namespace CodeAstrogator.Bridge
         /// theme, …) lives in the enclosing <see cref="WebViewBridge"/> (the "chat host"). Every host→web message
         /// this class posts carries <c>tab</c> = <see cref="Id"/> (see docs/multi-session-tabs-plan.md).
         /// </summary>
-        internal sealed class ChatSession : IDisposable, ITurnReviewHost, IRemoteControlHost
+        internal sealed partial class ChatSession : IDisposable, ITurnReviewHost, IRemoteControlHost
         {
             private readonly WebViewBridge _host;
 
@@ -192,6 +192,7 @@ namespace CodeAstrogator.Bridge
                 _permission.Dispose(); // stops the MCP listener + deletes the config file
                 _taskOutput.Dispose(); // stop tailing any still-running command output
                 _remote.Dispose(); // the remote session itself keeps running (re-adopted next start)
+                ReleaseClaim();
             }
 
             /// <summary>This tab's Remote Control.</summary>
@@ -331,6 +332,12 @@ namespace CodeAstrogator.Bridge
                     _deferredPrompt = msg;
                     return;
                 }
+                var reloads = _reloads;
+                if (!ClaimChat())
+                {
+                    ReturnPrompt(text, msg["attachments"] as JArray);
+                    return;
+                }
                 // A pending post-turn edit review no longer gates the next prompt: its changes keep being
                 // collected (see TurnReviews.BeginTurn).
 
@@ -437,6 +444,8 @@ namespace CodeAstrogator.Bridge
                 // This message owns the turn's checkpoints (RunPrompt takes the "before" snapshot and
                 // stores its sha here; OnTurnCompleted adds the "after" one).
                 _checkpointTurnMessage = userMsg;
+                if (_reloads != reloads)
+                    SendWholeSession(); // the chat had moved on elsewhere: its new messages, then this prompt
 
                 PostStatus("working");
                 RunPrompt(text, inlineImages);
@@ -1390,6 +1399,11 @@ namespace CodeAstrogator.Bridge
                             return;
                         }
                         var prompt = string.IsNullOrEmpty(args) ? command : command + " " + args;
+                        if (!ClaimChat())
+                        {
+                            ReturnPrompt(prompt, null);
+                            return;
+                        }
                         RecordMessage(new JObject
                         {
                             ["role"] = "user",
@@ -1552,7 +1566,7 @@ namespace CodeAstrogator.Bridge
                 bool isCurrent;
                 lock (_history)
                     isCurrent = string.Equals(_record.Id, transcript.SessionId, StringComparison.OrdinalIgnoreCase);
-                if (isCurrent && _session.IsBusy)
+                if ((isCurrent && _session.IsBusy) || ChatClaim.IsTakenElsewhere(transcript.SessionId))
                     return false;
 
                 SessionRecord record;
@@ -2532,6 +2546,8 @@ namespace CodeAstrogator.Bridge
                     PostNotify("Stop the current turn before rewinding.", "warning", 4000);
                     return;
                 }
+                if (!ClaimChat())
+                    return;
 
                 var cwd = _package.GetSolutionDirectory();
                 var restoreCode = scope == "code" || scope == "both";
@@ -2556,6 +2572,7 @@ namespace CodeAstrogator.Bridge
                 }
 
                 PostStatus("working", "Rewinding files…");
+                _rewinding = true;
                 _package.JoinableTaskFactory.RunAsync(async () =>
                 {
                     await TaskScheduler.Default;
@@ -2563,6 +2580,7 @@ namespace CodeAstrogator.Bridge
                         _record.Id, "safety-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss"));
                     var result = await _checkpoints.RestoreAsync(cwd!, sha, paths, safetyRef).ConfigureAwait(false);
                     await _package.JoinableTaskFactory.SwitchToMainThreadAsync();
+                    _rewinding = false;
                     PostStatus("ready");
                     FinishCheckpointRestore(sha, scope, result, restoreConversation);
                 }).Task.Forget();
@@ -2703,6 +2721,11 @@ namespace CodeAstrogator.Bridge
                     PostUndoableRewind();
                     return;
                 }
+                if (!ClaimChat())
+                {
+                    PostUndoableRewind();
+                    return;
+                }
                 var undo = (JObject)note["undo"]!;
                 var safetySha = undo.Value<string>("sha");
                 var target = undo.Value<string>("target") ?? "";
@@ -2716,6 +2739,7 @@ namespace CodeAstrogator.Bridge
                 }
 
                 PostStatus("working", "Undoing the rewind…");
+                _rewinding = true;
                 _package.JoinableTaskFactory.RunAsync(async () =>
                 {
                     await TaskScheduler.Default;
@@ -2739,6 +2763,7 @@ namespace CodeAstrogator.Bridge
                         }
                     }
                     await _package.JoinableTaskFactory.SwitchToMainThreadAsync();
+                    _rewinding = false;
                     PostStatus("ready");
                     if (result == null)
                         Post(new JObject
@@ -2949,6 +2974,7 @@ namespace CodeAstrogator.Bridge
                     ["appVersion"] = _host.GetInstalledVersion(),
                     ["hostName"] = AppInfo.HostName,
                     ["hasEditor"] = _package.HasEditor,
+                    ["elsewhere"] = _elsewhere,
                 });
             }
 

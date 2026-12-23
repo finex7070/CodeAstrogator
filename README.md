@@ -40,7 +40,8 @@ Both are the same chat. What differs is what surrounds it:
 | Review edits in the code editor or at the end of the turn | ✓ | – (diff card in the chat) |
 | Active file and selection as context, insert code into the editor | ✓ | – |
 
-You can use both side by side. Each keeps its own chats, settings and checkpoints.
+You can use both side by side. They share chats, archive, checkpoints and settings: open the same folder in the other one and go
+on where you left off. Only one of them can work in a chat at a time.
 
 ## Installation
 
@@ -196,7 +197,7 @@ Everything else is behind the gear: theme, plugins, and all settings under **Adv
 | **Ctrl+Page Up / Down**, **Alt+1…9** | Switch chats |
 | **Ctrl+F** | Find in the chat |
 | **Alt+C** (VS) | Open the chat |
-| **Ctrl+O**, **Ctrl+Shift+N** (app) | Open a folder, open a new window |
+| **Ctrl+O**, **Ctrl+Shift+N** (app) | Change the workspace, open a new window |
 
 ## License
 

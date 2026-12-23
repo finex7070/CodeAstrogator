@@ -104,6 +104,7 @@ namespace CodeAstrogator.Bridge
             _package.ActiveDocumentChanged += OnActiveDocumentChanged;
 
             _active = AddTab();
+            StartSharing(); // with other windows on the same data folder
 
             // The history belongs to the open solution/folder. After a VS restart the tool window is often created
             // before the solution has finished loading (→ "global" history) — follow the workspace when it opens or
@@ -143,6 +144,7 @@ namespace CodeAstrogator.Bridge
                 return;
             _disposed = true;
             _usageTimer?.Dispose();
+            _sharingTimer?.Dispose();
             _package.ThemeChanged -= OnHostThemeChanged;
             _package.OptionsChanged -= OnOptionsChanged;
             _package.ManualCheckRequested -= OnManualCheckRequested;

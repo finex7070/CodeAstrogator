@@ -174,6 +174,7 @@
       contextUsage: null,          // the CLI's context breakdown after the last turn (context.usage), null = none yet
       status: "ready",
       remoteActive: false,         // remote-control mode locks composer + transcript
+      elsewhere: false,            // Claude works on this chat in another window (chat.elsewhere): nothing can be sent here
       messages: [],                // rendered message records
       attachments: [],             // {id, name}
       rewoundPrompt: "",           // the prompt a conversation rewind put back into the composer
@@ -834,6 +835,11 @@
       case "mode.update": return applyModeUpdate(m);
       case "models.list": return applyModelCatalog(m.models || []);
       case "question.request": return questionRequest(m);
+      case "chat.elsewhere":
+        T.elsewhere = !!m.on;
+        if (T.elsewhere) setPromptSuggestion(""); // it predicted the prompt that is being answered there
+        updateSendEnabled();
+        return;
       case "turn.result": return turnResult(m);
       case "agent.result": return agentResult(m);
       case "usage.update": return usageUpdate(m);
@@ -1093,6 +1099,7 @@
     if (m.reviewEditsAtTurnEnd !== undefined) state.reviewEditsAtTurnEnd = !!m.reviewEditsAtTurnEnd;
     if (m.hostName) hostName = m.hostName;
     if (m.hasEditor !== undefined) hasEditor = !!m.hasEditor;
+    T.elsewhere = !!m.elsewhere;
     clearTurnReview(); // fresh session view → drop any pending changed-files review (host re-posts on reload)
     state.cwd = m.cwd || "";
     state.tokens = m.tokens || 0;
@@ -1140,7 +1147,7 @@
   function loadTranscript(m) {
     T.mirrorNodes = null; // a full load replaces whatever the live mirror drew
     // a stored next-prompt suggestion of this chat comes back (VS restart, solution reload, history switch)
-    setPromptSuggestion(m.promptSuggestion && !state.remoteActive && !isTurnActive() ? m.promptSuggestion : "");
+    setPromptSuggestion(m.promptSuggestion && !state.remoteActive && !isTurnActive() && !T.elsewhere ? m.promptSuggestion : "");
     state.sessionId = m.sessionId;
     state.title = m.title || state.title;
     state.messages = [];
@@ -2000,13 +2007,13 @@
     foot.appendChild(el("div", "ctx-note", note));
     const btn = el("button", "ctx-compact" + (pct >= 75 ? " hot" : ""), "Compact");
     btn.type = "button";
-    const locked = isTurnActive() || state.remoteActive;
+    const locked = isTurnActive() || state.remoteActive || T.elsewhere;
     btn.disabled = locked;
     btn.title = locked
       ? "Available once the current turn has finished"
       : "Run /compact: Claude summarizes the conversation so far to free up context";
     btn.addEventListener("click", () => {
-      if (isTurnActive() || state.remoteActive) return;
+      if (isTurnActive() || state.remoteActive || T.elsewhere) return;
       closeAllOverlays();
       runSlash("/compact");
     });
@@ -2143,7 +2150,7 @@
   function tabMarker(tab) {
     if (tab.remoteActive) return ""; // its broadcast icon shows that
     if (tab.status === "waiting-permission") return "attention";
-    if (tab.status === "working") return "working";
+    if (tab.status === "working" || tab.elsewhere) return "working";
     if (tab.status === "error" && tab !== activeTab) return "error";
     if (tab.unseen) return "done";
     return "";
@@ -5677,6 +5684,7 @@
   function canSend() {
     // A pending post-turn edit review no longer blocks the next prompt: the host keeps collecting the
     // changes of the following turns into the same list (cumulative against the first baseline).
+    if (T.elsewhere) return false;
     if (state.remoteActive) return hasPromptContent() && remoteCanPrompt() && !T.remoteSend && !remoteSlashLocked();
     return hasPromptContent() && !isTurnActive();
   }
@@ -5722,6 +5730,11 @@
     sendBtn.setAttribute("aria-label", title);
     updateStopTitle();
     queueHint.hidden = !state.queued;
+    if (T.elsewhere) {
+      queueHint.textContent = "Claude is working in this chat in another window";
+      queueHint.title = "You can continue here as soon as it is done there. What you write stays in the input.";
+      queueHint.hidden = false;
+    }
   }
 
   // ── Prompt queue: one prompt written during a turn, sent by itself when the turn ends ──
@@ -8037,7 +8050,7 @@
   }
   function buildFolderSection() {
     const wrap = el("div", "folder-section");
-    wrap.appendChild(el("div", "appearance-title", "Folder"));
+    wrap.appendChild(el("div", "appearance-title", "Workspace"));
     const run = (type, payload) => () => { closeAllOverlays(); post(type, payload || {}); };
 
     const recent = folderState.recent;
@@ -8060,8 +8073,8 @@
       wrap.appendChild(list);
       const chevron = el("button", "folder-chevron");
       chevron.appendChild(el("span", "", "▾"));
-      chevron.title = "Recent folders";
-      chevron.setAttribute("aria-label", "Recent folders");
+      chevron.title = "Recent workspaces";
+      chevron.setAttribute("aria-label", "Recent workspaces");
       current.appendChild(chevron);
       const show = () => {
         list.hidden = !folderListOpen;
@@ -8076,7 +8089,7 @@
       show();
     }
 
-    [["Open folder…", "folder.open", "Ctrl+O"], ["New window", "folder.newWindow", "Ctrl+Shift+N"]]
+    [["Change workspace…", "folder.change", "Ctrl+O"], ["New window", "folder.newWindow", "Ctrl+Shift+N"]]
       .forEach(([label, type, keys]) => {
         const b = el("button", "menu-item appearance-options-link", label);
         b.appendChild(el("span", "mi-sub", keys));
@@ -8089,7 +8102,7 @@
   document.addEventListener("keydown", (e) => {
     if (!folderState || !e.ctrlKey || e.altKey || e.metaKey) return;
     const key = e.key.toLowerCase();
-    const type = key === "o" && !e.shiftKey ? "folder.open" : key === "n" && e.shiftKey ? "folder.newWindow" : "";
+    const type = key === "o" && !e.shiftKey ? "folder.change" : key === "n" && e.shiftKey ? "folder.newWindow" : "";
     if (!type) return;
     e.preventDefault(); // else the browser's own dialog / window
     if (!e.repeat) post(type, {});

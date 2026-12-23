@@ -26,7 +26,7 @@ namespace CodeAstrogator.Services
     /// </summary>
     internal sealed class WindowsToastNotifier
     {
-        private static string AppId => AppInfo.DataFolderName + ".Chat";
+        private static string AppId => AppInfo.DataFolderName + (AppInfo.IsApp ? ".Standalone.Chat" : ".Chat");
         private const string Group = "codeastrogator";
 #if NETFRAMEWORK
         private const string WinRt = ", Windows.UI.Notifications, ContentType=WindowsRuntime";

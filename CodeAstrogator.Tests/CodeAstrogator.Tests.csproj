@@ -19,7 +19,7 @@
 
   <ItemGroup>
     <!-- The standalone app's own logic (no WPF, no Velopack) is tested here as well. -->
-    <Compile Include="..\Standalone\EditorCommand.cs;..\Standalone\JsonSettingsBackend.cs;..\Standalone\StableHash.cs" LinkBase="Standalone" />
+    <Compile Include="..\Standalone\EditorCommand.cs;..\Standalone\FormerDataFolder.cs" LinkBase="Standalone" />
   </ItemGroup>
 
   <ItemGroup>

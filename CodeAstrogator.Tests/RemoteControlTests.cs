@@ -302,6 +302,8 @@ namespace CodeAstrogator.Tests
             public string? RemoteLimitReached { get; set; }
             public bool IsFirstTab { get; set; } = true;
             public bool HasHeldPrompt { get; set; }
+            public bool ChatIsFree { get; set; } = true;
+            public bool ClaimChat(bool quiet) => ChatIsFree;
             public string? WorkspaceDirectory => @"C:\SampleShop";
             public (string? SessionId, string Title) CurrentChat => ("chat-1", "Sample chat");
             public CancellationToken ShutdownToken => CancellationToken.None;

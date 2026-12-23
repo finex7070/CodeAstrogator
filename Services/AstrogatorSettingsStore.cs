@@ -16,12 +16,14 @@ namespace CodeAstrogator.Services
         /// <summary>The values this instance last read or wrote (see <see cref="Write"/>). The defaults until the
         /// first read, so that a failed one doesn't end in overwriting everything with defaults.</summary>
         private Dictionary<string, object> _known = ToValues(new AstrogatorOptions());
+        private long _seen; // the backend's stamp when everything was read last (or written, with nothing new in between)
 
         public AstrogatorSettingsStore(ISettingsBackend store) => _store = store;
 
         /// <summary>Reads all values into a fresh snapshot, falling back to the defaults.</summary>
         public AstrogatorOptions Read()
         {
+            _seen = _store.Stamp;
             _store.Refresh();
             var d = new AstrogatorOptions(); // property initializers define the defaults
             var options = new AstrogatorOptions
@@ -88,6 +90,9 @@ namespace CodeAstrogator.Services
             return options;
         }
 
+        /// <summary>Another window has saved something that this instance has not read yet.</summary>
+        public bool ChangedElsewhere => _store.Stamp != _seen;
+
         /// <summary>
         /// Saves what changed since this instance last read or wrote the settings — not the whole snapshot: every
         /// VS window has its own copy, and writing all of it took back whatever another window had changed in the
@@ -96,8 +101,10 @@ namespace CodeAstrogator.Services
         public void Write(AstrogatorOptions o)
         {
             var values = ToValues(o);
+            var missedSomething = false;
             _store.Update(() =>
             {
+                missedSomething = ChangedElsewhere;
                 foreach (var change in Changes(_known, values, GetStoredList, _store.Exists))
                 {
                     switch (change.Value)
@@ -109,6 +116,8 @@ namespace CodeAstrogator.Services
                     }
                 }
             });
+            if (!missedSomething)
+                _seen = _store.Stamp;
             // our own view, not the merged one: the next comparison has to find only what changes here
             _known = values;
         }

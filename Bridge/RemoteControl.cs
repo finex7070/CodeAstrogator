@@ -27,6 +27,10 @@ namespace CodeAstrogator.Bridge
 
         string? WorkspaceDirectory { get; }
 
+        /// <summary>Remote Control is about to use the chat. False when another window works in it (the user is told unless
+        /// <paramref name="quiet"/>).</summary>
+        bool ClaimChat(bool quiet);
+
         /// <summary>The shown chat: its CLI session (null before the first turn) and its title.</summary>
         (string? SessionId, string Title) CurrentChat { get; }
 
@@ -221,6 +225,12 @@ namespace CodeAstrogator.Bridge
                 return;
             }
 
+            if (!_host.ClaimChat(quiet: false))
+            {
+                PostState("stopped");
+                return;
+            }
+
             // only now that it really starts: a review list the turn just built must neither block it nor be lost for nothing
             _host.KeepPendingReview();
 
@@ -402,7 +412,7 @@ namespace CodeAstrogator.Bridge
                 var running = currentId == null ? null : background.FirstOrDefault(s =>
                     string.Equals(s.SessionId, currentId, StringComparison.OrdinalIgnoreCase)
                     && !ClaudeBackgroundSessions.HasEnded(s));
-                if (running == null || IsActive || _host.IsTurnRunning)
+                if (running == null || IsActive || _host.IsTurnRunning || !_host.ClaimChat(quiet: true))
                     return;
                 // the chat may have moved on on the phone while VS was closed → mirror from the start
                 _cli.Adopt(exe, cwd, running, session => Attach(session, fromStart: true));

@@ -49,7 +49,12 @@ namespace CodeAstrogator
             // effort) from GetOptions() in its constructor — loading them later left the session on the
             // DEFAULTS while the UI rendered the persisted values (a silently dead toggle).
             // WebViewBridge re-syncs per turn as a second line of defence.
-            Host.LoadSettings(() => new VsSettingsBackend(this));
+            Host.LoadSettings(() =>
+            {
+                var shared = new JsonSettingsBackend(JsonSettingsBackend.DefaultFile);
+                SettingsImport.Run(new VsSettingsBackend(this), shared); // once, from versions up to 2.0.2
+                return shared;
+            });
 
             if (await GetServiceAsync(typeof(IMenuCommandService)) is OleMenuCommandService commandService)
             {
