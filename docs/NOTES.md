@@ -225,7 +225,7 @@ app has to open the folder of the solution, not one above or below it.
 **One window works in a chat at a time** (`ChatClaim`, a named event per chat id; Windows drops it when the process ends, so a crash
 leaves nothing behind). Taken for a turn, background tasks, a queued prompt, a rewind and Remote Control; given back about two
 seconds after the work has ended and been saved. The other windows get `chat.elsewhere { on }` (also `elsewhere` in `session.init`):
-Send is off, a hint says why, the tab shows the working mark. If both send at the same moment, one gets its prompt and attachments
+Send is off, a hint says why, the prompt suggestion is hidden, the tab shows the working mark. If both send at the same moment, one gets its prompt and attachments
 back into the input. Turns always continue the saved session id, so the CLI goes on in the same conversation.
 
 **Settings.** One `settings.json`; "Settings and several VS windows" applies to all windows, and changes are now taken over within
@@ -237,7 +237,8 @@ what is there already stays. The old folder is a backup and is deleted 30 days l
 of the same folder, the extension's stay: two shadow repos cannot be combined, so the app's old chats lose their rewind buttons.
 
 Tested: `SharingTests`; two real windows with a fake CLI (take over, lock, go on in the same session, both at once, theme,
-restart); the move with a copy of real data (101 chats, none lost). **Not checked:** the extension itself in Visual Studio next to the app.
+restart); the move with a copy of real data (101 chats, none lost). Jan checked the extension in Visual Studio
+next to the app with a real chat (takeover, lock) and the approval cards in the app.
 
 ## Notice/announcement + update banner (2026-06-10, generalized + remote-gated + update check 2026-06-16)
 - **What:** Generic notice bar **below the header** (`#notice-banner` in `index.html`,

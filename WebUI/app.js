@@ -837,6 +837,7 @@
       case "question.request": return questionRequest(m);
       case "chat.elsewhere":
         T.elsewhere = !!m.on;
+        if (T.elsewhere) setPromptSuggestion(""); // it predicted the prompt that is being answered there
         updateSendEnabled();
         return;
       case "turn.result": return turnResult(m);
@@ -1146,7 +1147,7 @@
   function loadTranscript(m) {
     T.mirrorNodes = null; // a full load replaces whatever the live mirror drew
     // a stored next-prompt suggestion of this chat comes back (VS restart, solution reload, history switch)
-    setPromptSuggestion(m.promptSuggestion && !state.remoteActive && !isTurnActive() ? m.promptSuggestion : "");
+    setPromptSuggestion(m.promptSuggestion && !state.remoteActive && !isTurnActive() && !T.elsewhere ? m.promptSuggestion : "");
     state.sessionId = m.sessionId;
     state.title = m.title || state.title;
     state.messages = [];
