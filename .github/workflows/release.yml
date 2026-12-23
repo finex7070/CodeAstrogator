@@ -87,12 +87,6 @@ jobs:
         run: |
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           & "$vs\Common7\IDE\CommonExtensions\Microsoft\TestWindow\vstest.console.exe" CodeAstrogator.Tests\bin\Release\net472\CodeAstrogator.Tests.dll
-      - name: The Marketplace tool supports trusted publishing # found out here, not after the release is out
-        run: |
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
-          $help = & "$vs\VSSDK\VisualStudioIntegration\Tools\Bin\VsixPublisher.exe" publish 2>&1 | Out-String
-          if ($help -notmatch '-oidc') { Write-Output "::error::VsixPublisher.exe has no -oidc option"; exit 1 }
-          exit 0 # without arguments the tool itself reports an error
       - uses: actions/upload-artifact@v7
         with:
           name: extension
@@ -165,8 +159,11 @@ jobs:
         with:
           name: extension
           path: files
-      - name: Publish
-        run: |
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
-          & "$vs\VSSDK\VisualStudioIntegration\Tools\Bin\VsixPublisher.exe" publish -payload files\CodeAstrogator.vsix -publishManifest vs-publish.json -oidc
-          exit $LASTEXITCODE
+      # Not the runner's own VsixPublisher.exe: 18.13.1091 fails every upload with "VS30063: You are not authorized"
+      # (madskristensen/publish-marketplace#4). This action brings 18.12.1606 and does the trusted publishing itself.
+      # Pinned to a commit because it handles the Marketplace credential; read action.yml before moving to a newer one.
+      - uses: madskristensen/publish-marketplace@13c084dbc985120c3e88f5cb194df3b97f39ad3b # v2.2.3
+        with:
+          extension-file: files/CodeAstrogator.vsix
+          publish-manifest-file: vs-publish.json
+          oidc: true

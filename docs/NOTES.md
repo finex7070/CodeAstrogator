@@ -182,8 +182,8 @@ changelog don't fit together. The release stays a draft until all files are atta
 `/releases/latest`. `releases.win.json` and the `.nupkg` must keep their names (the app's updater reads them). Keep `VPK_VERSION`
 in step with the Velopack package. A push that changes the workflow file runs everything except the release.
 
-**Visual Studio Marketplace (job `marketplace`, 2.0.2, user request).** After the GitHub release, `VsixPublisher.exe publish -oidc`
-uploads the same `.vsix`. This is *Trusted Publishing* (Microsoft, October 2026): the job proves its repository and workflow to the
+**Visual Studio Marketplace (job `marketplace`, 2.0.2, user request).** After the GitHub release, the action
+`madskristensen/publish-marketplace` (pinned to a commit) uploads the same `.vsix`. This is *Trusted Publishing* (Microsoft, October 2026): the job proves its repository and workflow to the
 Marketplace, so there is **no token or secret** — don't add a personal access token. It needs a policy once, at
 marketplace.visualstudio.com/manage → publisher CodeAstrogator → Trusted Publishing: owner `finex7070`, repository
 `CodeAstrogator`, workflow `release.yml`, no environment. Renaming the workflow file or the repository breaks it.
@@ -197,6 +197,9 @@ marketplace.visualstudio.com/manage → publisher CodeAstrogator → Trusted Pub
 - **`<Tags>` in the vsixmanifest are separated with semicolons** (each at most 50 characters). The first real upload (2.0.2,
   2026-12-23) failed with `VsixPub0023` because the list had commas and counted as one tag; the `check` job now looks for it.
   The tags are the ones that were on the store page before.
+- **Not `VsixPublisher.exe -oidc` from the runner's Visual Studio:** 18.13.1091 gets its credential, but every upload then fails
+  with `VS30063: You are not authorized` (second attempt on 2026-12-23; madskristensen/publish-marketplace#4). The native
+  `-oidc` of 18.12.1606 fails earlier (microsoft/vsmarketplace#2310). The action does the exchange itself and uploads with 18.12.1606.
 - The tool checks tags and texts only after it has the GitHub identity, so a local run with `-oidc` does not show such errors.
   Limits: name 80, description 280, 3 categories.
 
