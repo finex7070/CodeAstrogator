@@ -595,6 +595,7 @@ namespace CodeAstrogator.Bridge
                 ["colorBlindDiffs"] = o.ColorBlindDiffs,
                 ["showTimestamps"] = o.ShowMessageTimestamps,
                 ["showStage"] = o.ShowRocketStage,
+                ["seasonalEvents"] = o.SeasonalEvents,
             });
         }
 

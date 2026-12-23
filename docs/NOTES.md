@@ -50,7 +50,7 @@ flagged.
 # Install: close VS, double-click bin\Release\net472\CodeAstrogator.vsix
 # (overinstalls the old version). Debugging: F5 → Experimental Instance.
 # Test the UI in isolation: open WebUI\index.html in the browser (mock adapter).
-# JS syntax check after each change: node --check WebUI\app.js (and WebUI\stage.js, WebUI\qr.js)
+# JS syntax check after each change: node --check WebUI\app.js (and WebUI\stage.js, WebUI\seasons.js, WebUI\qr.js)
 ```
 Checked against **Claude Code CLI 2.1.178** (full re-verification 2026-06-17; earlier baseline
 2.1.161/2.1.162 — re-test flags/endpoints on CLI update). **2.1.178 re-test summary:** `--effort`
@@ -134,7 +134,7 @@ still holds**: measured at `tools/call` time, `old_string` was still on disk and
   Effort, Theme, Verbosity, Restore last session, AutoAddActiveFile, IncludeSelectedLines,
   ActiveFileOnByDefault, the three repo-fetch opt-ins);
   definitions in `CodeAstrogatorExtension.cs` (see "Unified Settings").
-- `WebUI/` — index.html / app.css / app.js / stage.js / qr.js (dependency-free; mock adapter when the
+- `WebUI/` — index.html / app.css / app.js / stage.js / seasons.js / qr.js (dependency-free; mock adapter when the
   host is missing; qr.js = own QR encoder for the remote link).
 
 ## Notice/announcement + update banner (2026-06-10, generalized + remote-gated + update check 2026-06-16)
@@ -982,6 +982,30 @@ only knows the switch `ShowRocketStage` (`appearance.state.showStage`).
 - **Plain line** (`.stage.plain`: text + Stop, only during a turn): switched off, or panel lower than 400 px. **Still:** reduced motion and a hidden page
   jump to the end state; under reduced motion the sky stands still, too.
 - **Cost:** transform and opacity only; landed, nothing runs except a short gesture every few seconds.
+
+### Seasonal events (2026-12-23)
+User request. `WebUI/seasons.js` (`window.AstroSeasons`) holds the calendar, the pictures and the shows; `stage.js` puts them up (`dress`) and calls
+the shows (`nextShow`/`perform`); lines in `config.js` (`seasonPhrases`, mixed in among the usual ones). Outside the events the stage has no extra
+element and no `data-season`, so it looks and behaves as before.
+
+| Event | Days (local time) | Landed | In the air |
+|---|---|---|---|
+| `winter` | Dec 1–30 | Christmas tree, gifts, snowman, firs; lights blink, snow falls; Santa hat | Santa's sleigh passes |
+| `newyear` | Dec 31 + Jan 1 | he swings a sparkler and skyrockets go up from the crates; champagne; party hat | fireworks |
+| `easter` | Monday before Easter – Easter Monday | nest, chick, tulips, egg; a bunny peeks out from behind the rocket; bunny ears | the bunny on a carrot rocket, tumbling eggs, an egg as planet |
+| `valentine` | Feb 14 | roses, chocolates, mailbox, heart balloons; hearts float up; heart headband, a rose in his hand | a winged letter, hearts, a heart as planet |
+| `april` | Apr 1 (before `easter`) | the rocket stands on its nose until he is aboard; rubber duck, banana peel, jack-in-the-box, red button; propeller cap and joke glasses | backwards (the sky runs the other way), rubber duck, falling odds and ends |
+| `birthday` | Jun 16 (first published on GitHub) | cake, gifts, balloons, confetti; party hat, a balloon in his hand | balloons, confetti |
+| `halloween` | Oct 28 – Nov 1 | pumpkins, grave of a bug, dead tree; a ghost peeks out; witch hat | a witch, bats, a pumpkin as planet |
+
+- **Switch:** `SeasonalEvents` (default on; settings window "Appearance", below the rocket, only with it) → `appearance.state.seasonalEvents` → `stage.seasons`.
+- **No dates or years** in the pictures, the lines and the changelog (user decision 2026-12-23); the days are only in the code and in this table.
+- **Preview any time in the browser:** `WebUI/index.html?season=winter|newyear|valentine|april|easter|birthday|halloween|none`.
+- The day is checked with every new line, so an open panel changes by itself after midnight.
+- **Room:** the first piece stands left of the rocket in every panel (`--ship` is at least 66 px during an event); the others need 480, 600 and 720 px
+  (`.w1`–`.w3`). Nothing reaches above the row (fireworks included), so the transcript stays uncovered.
+- **No endless animation:** shows are one-shot Web Animations every few seconds; their elements (`.sg-guest`) remove themselves. Reduced motion →
+  decoration only. The hat is a separate picture because `.sg-head` is clipped; it is in logo coordinates, like the face.
 
 ## Stop button & prompt queue (2026-11-04)
 - **Pure web-side** (`app.js` "Prompt queue", `index.html` `.send-slot`, `app.css`) — no new host↔web message:

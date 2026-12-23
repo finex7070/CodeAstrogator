@@ -55,6 +55,9 @@ namespace CodeAstrogator.Options
         /// <summary>The rocket and the astronaut above the input (settings window); off = a plain line while a turn runs.</summary>
         public bool ShowRocketStage { get; set; } = true;
 
+        /// <summary>Decorate the rocket stage at Christmas, New Year, Easter, Halloween and a few other days (settings window; needs <see cref="ShowRocketStage"/>).</summary>
+        public bool SeasonalEvents { get; set; } = true;
+
         /// <summary>How strongly message bubbles are tinted: <c>off</c> | <c>subtle</c> | <c>normal</c> | <c>strong</c>.</summary>
         public string BubbleIntensity { get; set; } = "normal";
         public static readonly string[] BubbleIntensities = { "off", "subtle", "normal", "strong" };
