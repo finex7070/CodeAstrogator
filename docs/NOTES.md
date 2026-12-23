@@ -191,9 +191,14 @@ marketplace.visualstudio.com/manage → publisher CodeAstrogator → Trusted Pub
   listing) must stay as they are, or it is no longer the same listing. Its editor schema rejects the hyphen; the store has it.
 - The upload takes the page text from `marketplace-overview.md` and name, description and tags from the vsixmanifest, so
   change those files and not the page in the browser.
-- The GitHub release is already out at that point. If the job fails: fix the cause, then "Re-run failed jobs".
-- **Checked locally (no upload):** the manifest passes the tool's own validation, which then stops at the missing GitHub
-  identity. **Not checked yet:** a real upload.
+- The GitHub release is already out at that point. If the job fails for a reason outside the repository (e.g. the policy):
+  "Re-run failed jobs". If the files are wrong: fix them on `main`, then Actions → Release → "Run workflow" on `main` with the
+  Marketplace box ticked. That builds `main` with its current version and uploads only to the Marketplace.
+- **`<Tags>` in the vsixmanifest are separated with semicolons** (each at most 50 characters). The first real upload (2.0.2,
+  2026-12-23) failed with `VsixPub0023` because the list had commas and counted as one tag; the `check` job now looks for it.
+  The tags are the ones that were on the store page before.
+- The tool checks tags and texts only after it has the GitHub identity, so a local run with `-oidc` does not show such errors.
+  Limits: name 80, description 280, 3 categories.
 
 ## Notice/announcement + update banner (2026-06-10, generalized + remote-gated + update check 2026-06-16)
 - **What:** Generic notice bar **below the header** (`#notice-banner` in `index.html`,
