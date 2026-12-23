@@ -191,9 +191,7 @@ namespace CodeAstrogator.Services
         /// <summary>History file for a workspace (solution dir) — stable hash key.</summary>
         public static string GetHistoryPath(string? solutionDir)
         {
-            var baseDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "CodeAstrogator", "history");
+            var baseDir = Path.Combine(AppInfo.DataDir, "history");
             var key = string.IsNullOrEmpty(solutionDir)
                 ? "global"
                 : HashKey(solutionDir!.TrimEnd('\\', '/').ToLowerInvariant());

@@ -74,8 +74,7 @@ namespace CodeAstrogator.Core
         public const string LogFileName = "install.log";
 
         /// <summary><c>%LocalAppData%\CodeAstrogator\updates</c>.</summary>
-        public static string DefaultUpdatesDir => Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CodeAstrogator", "updates");
+        public static string DefaultUpdatesDir => Path.Combine(AppInfo.DataDir, "updates");
 
         // ── GitHub release ───────────────────────────────────────────────────
 

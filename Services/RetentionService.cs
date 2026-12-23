@@ -16,8 +16,7 @@ namespace CodeAstrogator.Services
         /// missing there is gone (<see cref="Core.ChatLifetime.CliIsReliable"/>).</summary>
         internal static volatile bool CliKnowsOurChats;
 
-        private static string BaseDir => Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CodeAstrogator");
+        private static string BaseDir => Core.AppInfo.DataDir;
 
         /// <summary>Runs all sweeps. Safe to call from a background thread; each part is independent
         /// and best-effort. A non-positive day count skips that sweep entirely.</summary>

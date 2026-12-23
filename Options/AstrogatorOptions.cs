@@ -13,6 +13,10 @@ namespace CodeAstrogator.Options
     {
         public string ClaudeExecutablePath { get; set; } = "";
 
+        /// <summary>Standalone app only: the command line that opens a source file, with {file}, {line} and {column}
+        /// (see Standalone/EditorCommand). Empty = Visual Studio Code if installed, else Notepad.</summary>
+        public string EditorCommand { get; set; } = "";
+
         // ── Model·Mode popover state (persisted across new chats + VS restarts) ──
         // These are driven by the in-chat Model·Mode popover (model.set / effort.set /
         // ultracode.set / permission.set), NOT by the settings window. They are the sticky

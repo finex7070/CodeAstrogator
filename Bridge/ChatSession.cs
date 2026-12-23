@@ -8,12 +8,7 @@ using CodeAstrogator.Core;
 using CodeAstrogator.Core.EditReview;
 using CodeAstrogator.Options;
 using CodeAstrogator.Services;
-using EnvDTE;
-using EnvDTE80;
-using Microsoft.VisualStudio;
-using Microsoft.VisualStudio.PlatformUI;
 using Microsoft.VisualStudio.Shell;
-using Microsoft.VisualStudio.Shell.Interop;
 using Microsoft.VisualStudio.Threading;
 using Microsoft.Web.WebView2.Core;
 using Newtonsoft.Json.Linq;
@@ -111,12 +106,12 @@ namespace CodeAstrogator.Bridge
             private volatile bool _transcriptShown;
 
             // ── what the tabs share (owned by the host) ─────────────────────────────
-            private CodeAstrogatorPackage _package => _host._package;
+            private ChatHost _package => _host._package;
             private SessionHistoryStore _history => _host._history;
             private GitCheckpointService _checkpoints => _host._checkpoints;
-            private EditReviewController _editReview => _host._editReview;
+            private IEditReviewEditor _editReview => _host._editReview;
             private WindowsToastNotifier _toasts => _host._toasts;
-            private ActiveDocumentTracker _activeDocs => _host._activeDocs;
+            private string? ActiveDocumentPath => _package.ActiveDocumentPath;
             private bool _disposed => _closed || _host._disposed;
             private string? _planLabel => _host._planLabel;
             private void PostNotify(string message, string level = "error", int autoCloseMs = 0) =>
@@ -313,7 +308,7 @@ namespace CodeAstrogator.Bridge
                 _session.Settings.Effort = _mode.Effort;
                 _session.Settings.Ultracode = _mode.Ultracode;
                 _session.Settings.PermissionMode = _mode.PermissionMode;
-                _session.Settings.ReviewEditsAtTurnEnd = opt.ReviewEditsAtTurnEnd;
+                _session.Settings.ReviewEditsAtTurnEnd = _package.ReviewEditsAtTurnEnd;
                 _session.Settings.McpToolTimeoutMs = PromptTimeoutMs(opt);
                 _session.Settings.PromptSuggestions = opt.PromptSuggestions;
             }
@@ -367,8 +362,8 @@ namespace CodeAstrogator.Bridge
                     }
                 }
                 if (ActiveFileEffective
-                    && !string.IsNullOrEmpty(_activeDocs.CurrentPath)
-                    && !references.Any(r => string.Equals(r.path, _activeDocs.CurrentPath, StringComparison.OrdinalIgnoreCase)))
+                    && !string.IsNullOrEmpty(ActiveDocumentPath)
+                    && !references.Any(r => string.Equals(r.path, ActiveDocumentPath, StringComparison.OrdinalIgnoreCase)))
                 {
                     var sel = GetActiveSelection();
                     var lineSuffix = "";
@@ -376,13 +371,13 @@ namespace CodeAstrogator.Bridge
                         lineSuffix = sel.Value.top == sel.Value.bottom
                             ? "#L" + sel.Value.top
                             : "#L" + sel.Value.top + "-" + sel.Value.bottom;
-                    references.Add((_activeDocs.CurrentPath!, lineSuffix));
-                    var afName = System.IO.Path.GetFileName(_activeDocs.CurrentPath!);
+                    references.Add((ActiveDocumentPath!, lineSuffix));
+                    var afName = System.IO.Path.GetFileName(ActiveDocumentPath!);
                     if (sel != null)
                         afName += sel.Value.top == sel.Value.bottom
                             ? ":" + sel.Value.top
                             : ":" + sel.Value.top + "-" + sel.Value.bottom;
-                    display.Add(new JObject { ["name"] = afName, ["path"] = _activeDocs.CurrentPath! + lineSuffix });
+                    display.Add(new JObject { ["name"] = afName, ["path"] = ActiveDocumentPath! + lineSuffix });
                 }
                 if (_remote.IsActive)
                 {
@@ -583,7 +578,7 @@ namespace CodeAstrogator.Bridge
                 // diff card. Falls back to the normal card when there's nothing to review.
                 EditReviewSession? review = null;
                 if (!isQuestion
-                    && _package.GetOptions().ReviewEditsInEditor
+                    && _package.ReviewEditsInEditor
                     && EditReviewSession.IsReviewableTool(req.ToolName))
                 {
                     try
@@ -732,8 +727,31 @@ namespace CodeAstrogator.Bridge
                 var p = ResolvePending(requestId, "deny", FormatQuestionAnswers(answers));
                 if (p == null)
                     return; // unknown/stale (e.g. mock)
-                RecordQuestionMessage(p, answers);
+                RecordQuestionMessage(p, answers, "answered");
                 PostStatusAfterDecision();
+            }
+
+            /// <summary>✕ on a question card: nothing is answered and the turn ends, so the user can write a prompt of
+            /// their own instead. Settling only the question would let Claude carry on without the answer.</summary>
+            private void HandleQuestionCancel(string requestId)
+            {
+                ThreadHelper.ThrowIfNotOnUIThread();
+                var p = ResolvePending(requestId, "deny", "The user cancelled the question without answering it.");
+                if (p == null)
+                    return; // the CLI gave up on it a moment ago — the turn has moved on
+                RecordQuestionMessage(p, new JArray(), "cancelled");
+                StopTurnByUser();
+            }
+
+            private void StopTurnByUser()
+            {
+                ThreadHelper.ThrowIfNotOnUIThread();
+                DenyAllPendingPermissions("Turn stopped"); // let blocked MCP calls return
+                _session.StopTurn();
+                PostSystemNote("Turn stopped"); // decision #11
+                // A cancelled turn emits no TurnResultEvent, so build the changed-files review list
+                // here from whatever baselines were captured before the stop (edits already applied).
+                BuildAndPostTurnReviewList();
             }
 
             /// <summary>Renders the user's answers as the tool-result text the model will read.</summary>
@@ -762,7 +780,7 @@ namespace CodeAstrogator.Bridge
 
             /// <summary>Persists an answered question card (role "question") so it survives a reload,
             /// replacing the redundant tool message of the same tool_use_id.</summary>
-            private void RecordQuestionMessage(PendingPermission p, JArray answers)
+            private void RecordQuestionMessage(PendingPermission p, JArray answers, string status)
             {
                 var rec = new JObject
                 {
@@ -770,7 +788,7 @@ namespace CodeAstrogator.Bridge
                     ["id"] = p.RequestId,
                     ["questions"] = (p.Input["questions"] as JArray)?.DeepClone() ?? new JArray(),
                     ["answers"] = answers.DeepClone(),
-                    ["status"] = "answered",
+                    ["status"] = status,
                     ["ts"] = DateTime.UtcNow.ToString("o"),
                 };
                 lock (_history)
@@ -964,7 +982,7 @@ namespace CodeAstrogator.Bridge
                     // The toggle is on, yet this turn did NOT route edits through the hook — so the CLI
                     // applied them itself and no pre-edit baseline exists. Every failure below used to be
                     // silent ("the option does nothing"), which is the hardest kind to diagnose: say it.
-                    if (_package.GetOptions().ReviewEditsAtTurnEnd
+                    if (_package.ReviewEditsAtTurnEnd
                         && _session.LaunchedPermissionMode == "acceptEdits")
                     {
                         PostSystemNote("End-of-turn edit review was not armed for this turn — the CLI applied "
@@ -1549,11 +1567,11 @@ namespace CodeAstrogator.Bridge
                     SendSessionInit();
                     SendActiveFile();
                     SendTranscript(record);
-                    PostSystemNote("Remote session imported — it ended while Visual Studio was closed");
+                    PostSystemNote("Remote session imported — it ended while " + AppInfo.HostName + " was closed");
                 }
                 else
                 {
-                    _host.PostNotify($"The remote session \"{record.Title}\" ended while Visual Studio was closed. Its messages are in the chat (history).", "info", 10000);
+                    _host.PostNotify($"The remote session \"{record.Title}\" ended while {AppInfo.HostName} was closed. Its messages are in the chat (history).", "info", 10000);
                 }
                 return true;
             }
@@ -2248,7 +2266,7 @@ namespace CodeAstrogator.Bridge
             internal void SendActiveFile()
             {
                 ThreadHelper.ThrowIfNotOnUIThread();
-                var path = _activeDocs.CurrentPath;
+                var path = ActiveDocumentPath;
                 var sel = GetActiveSelection();
                 Post(new JObject
                 {
@@ -2908,8 +2926,8 @@ namespace CodeAstrogator.Bridge
                     ["ultracode"] = _session.Settings.Ultracode,
                     ["permissionMode"] = _session.Settings.PermissionMode,
                     ["autoAcceptCommands"] = options.AutoAcceptCommands,
-                    ["reviewEditsInEditor"] = options.ReviewEditsInEditor,
-                    ["reviewEditsAtTurnEnd"] = options.ReviewEditsAtTurnEnd,
+                    ["reviewEditsInEditor"] = _package.ReviewEditsInEditor,
+                    ["reviewEditsAtTurnEnd"] = _package.ReviewEditsAtTurnEnd,
                     ["cwd"] = _package.GetSolutionDirectory() ?? "",
                     ["tokens"] = _session.TotalTokens,
                     ["contextTokens"] = _record.ContextTokens,
@@ -2928,7 +2946,9 @@ namespace CodeAstrogator.Bridge
                     ["autoUpdateEnabled"] = options.AutoUpdateEnabled,
                     ["autoUpdateDecided"] = options.AutoUpdateDecided,
                     ["checkpoints"] = BuildCheckpointsState(),
-                    ["appVersion"] = GetInstalledVersion(),
+                    ["appVersion"] = _host.GetInstalledVersion(),
+                    ["hostName"] = AppInfo.HostName,
+                    ["hasEditor"] = _package.HasEditor,
                 });
             }
 
@@ -2955,8 +2975,8 @@ namespace CodeAstrogator.Bridge
                     ["permissionMode"] = _session.Settings.PermissionMode,
                     ["planMode"] = _session.Settings.PlanMode,
                     ["autoAcceptCommands"] = options.AutoAcceptCommands,
-                    ["reviewEditsInEditor"] = options.ReviewEditsInEditor,
-                    ["reviewEditsAtTurnEnd"] = options.ReviewEditsAtTurnEnd,
+                    ["reviewEditsInEditor"] = _package.ReviewEditsInEditor,
+                    ["reviewEditsAtTurnEnd"] = _package.ReviewEditsAtTurnEnd,
                 });
             }
 
@@ -3008,7 +3028,7 @@ namespace CodeAstrogator.Bridge
                 var options = _package.GetOptions();
                 if (_disposed || !options.ToastNotifications)
                     return;
-                if (options.ToastOnlyWhenInactive && WindowsToastNotifier.IsVisualStudioForeground())
+                if (options.ToastOnlyWhenInactive && WindowsToastNotifier.IsOwnWindowForeground())
                     return;
                 string title;
                 lock (_history)
@@ -3056,12 +3076,7 @@ namespace CodeAstrogator.Bridge
                         HandlePromptSend(msg);
                         return true;
                     case "turn.stop":
-                        DenyAllPendingPermissions("Turn stopped"); // let blocked MCP calls return
-                        _session.StopTurn();
-                        PostSystemNote("Turn stopped"); // decision #11
-                        // A cancelled turn emits no TurnResultEvent, so build the changed-files review list
-                        // here from whatever baselines were captured before the stop (edits already applied).
-                        BuildAndPostTurnReviewList();
+                        StopTurnByUser();
                         return true;
                     case "tool.stop":
                         HandleToolStop(msg.Value<string>("id"));
@@ -3123,6 +3138,9 @@ namespace CodeAstrogator.Bridge
                         return true;
                     case "question.answer":
                         HandleQuestionAnswer(msg);
+                        return true;
+                    case "question.cancel":
+                        HandleQuestionCancel(msg.Value<string>("requestId") ?? "");
                         return true;
                     case "slash.run":
                         HandleSlashRun(msg.Value<string>("command") ?? "", msg.Value<string>("args"));

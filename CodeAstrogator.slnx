@@ -3,4 +3,5 @@
     <Deploy />
   </Project>
   <Project Path="CodeAstrogator.Tests\CodeAstrogator.Tests.csproj" />
+  <Project Path="Standalone\CodeAstrogator.Standalone.csproj" />
 </Solution>

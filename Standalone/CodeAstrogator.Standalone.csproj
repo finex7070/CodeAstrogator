@@ -1,0 +1,57 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <!-- The Windows SDK version brings the WinRT projection the notifications need (WindowsToastNotifier). -->
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained> <!-- the release build passes true -->
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <LangVersion>14</LangVersion>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <RootNamespace>CodeAstrogator.Standalone</RootNamespace>
+    <AssemblyName>CodeAstrogator</AssemblyName>
+    <StartupObject>CodeAstrogator.Standalone.Program</StartupObject>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <IsPackable>false</IsPackable>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <!-- One version for both: the extension's manifest. -->
+    <Version>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)..\source.extension.vsixmanifest')), '(?&lt;=&lt;Identity [^&gt;]*Version=&quot;)[^&quot;]+').Value)</Version>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <Product>Code Astrogator</Product>
+    <!-- WPF0001: Application.ThemeMode is marked experimental -->
+    <NoWarn>$(NoWarn);WPF0001</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Shared with the extension: everything except what talks to Visual Studio. -->
+    <Compile Include="..\Core\**\*.cs" LinkBase="Shared\Core" />
+    <Compile Include="..\Options\**\*.cs" LinkBase="Shared\Options" />
+    <Compile Include="..\Bridge\**\*.cs" LinkBase="Shared\Bridge" />
+    <Compile Include="..\Services\**\*.cs" LinkBase="Shared\Services"
+             Exclude="..\Services\Vs*.cs;..\Services\ActiveDocumentTracker.cs;..\Services\EditReviewController.cs;..\Services\ThemeService.cs" />
+    <Compile Include="..\ToolWindows\AstrogatorSettingsWindow.cs;..\ToolWindows\ClaudeChatWindowControl.cs" LinkBase="Shared\ToolWindows" />
+    <Compile Include="..\Editor\EditReviewPalette.cs" LinkBase="Shared\Editor" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="..\WebUI\**\*" LinkBase="WebUI" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\models.json;..\CHANGELOG.md" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\Resources\icon-90.png" Link="Resources\icon-90.png" CopyToOutputDirectory="PreserveNewest" />
+    <Resource Include="app.ico" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Works without Visual Studio (JoinableTaskFactory, used all over the shared bridge). -->
+    <PackageReference Include="Microsoft.VisualStudio.Threading" Version="17.14.15" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2592.51" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <PackageReference Include="System.Management" Version="9.0.0" />
+    <!-- Installer + updates. Keep in step with the vpk version in .github/workflows/release.yml. -->
+    <PackageReference Include="Velopack" Version="1.2.161" />
+  </ItemGroup>
+
+</Project>

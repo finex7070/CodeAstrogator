@@ -15,11 +15,11 @@
     <InternalsVisibleTo Include="CodeAstrogator.Tests" />
   </ItemGroup>
   <ItemGroup>
-    <!-- The test project lives in a subfolder; keep it out of this project's globs. -->
-    <Compile Remove="CodeAstrogator.Tests\**" />
-    <Content Remove="CodeAstrogator.Tests\**" />
-    <None Remove="CodeAstrogator.Tests\**" />
-    <EmbeddedResource Remove="CodeAstrogator.Tests\**" />
+    <!-- The test project and the standalone app live in subfolders; keep them out of this project's globs. -->
+    <Compile Remove="CodeAstrogator.Tests\**;Standalone\**" />
+    <Content Remove="CodeAstrogator.Tests\**;Standalone\**" />
+    <None Remove="CodeAstrogator.Tests\**;Standalone\**" />
+    <EmbeddedResource Remove="CodeAstrogator.Tests\**;Standalone\**" />
   </ItemGroup>
   <ItemGroup>
     <Reference Include="System.Design" />

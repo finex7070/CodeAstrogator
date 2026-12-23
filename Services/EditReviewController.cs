@@ -19,7 +19,7 @@ namespace CodeAstrogator.Services
     /// (red/green diff + per-hunk Accept/Reject), and reports back to the bridge once every hunk is
     /// decided so it can reconstruct <c>updatedInput</c> from the accepted hunks. UI-thread only.
     /// </summary>
-    internal sealed class EditReviewController : ITurnReviewEditor, IDisposable
+    internal sealed class EditReviewController : Bridge.IEditReviewEditor
     {
         private readonly CodeAstrogatorPackage _package;
         private readonly Action<string> _onReviewCompleted; // requestId → bridge.FinalizeEditReview

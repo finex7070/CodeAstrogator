@@ -18,7 +18,7 @@ namespace CodeAstrogator.Bridge
     /// </summary>
     internal sealed class ManagementPanel
     {
-        private readonly CodeAstrogatorPackage _package;
+        private readonly ChatHost _package;
         private readonly Action<JObject> _post;
         // names of the skills the last turn's session loaded (system/init) — marks which skills are in use
         private volatile IReadOnlyList<string>? _loadedSkills;
@@ -27,7 +27,7 @@ namespace CodeAstrogator.Bridge
         /// read may be out of date already.</summary>
         private readonly Dictionary<string, bool> _loading = new Dictionary<string, bool>(StringComparer.Ordinal);
 
-        public ManagementPanel(CodeAstrogatorPackage package, Action<JObject> post)
+        public ManagementPanel(ChatHost package, Action<JObject> post)
         {
             _package = package;
             _post = post;

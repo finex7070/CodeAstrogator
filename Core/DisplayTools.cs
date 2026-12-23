@@ -32,6 +32,8 @@ namespace CodeAstrogator.Core
         /// <summary>True for the stream/permission name of one of these tools (mcp__vsbridge__show_*).</summary>
         public static bool IsDisplayToolRef(string? toolName) => toolName == ShowPathRef || toolName == ShowImageRef;
 
+        private static string InHost => AppInfo.HostName == "Visual Studio" ? " in Visual Studio" : "";
+
         /// <summary>The tools/list entries.</summary>
         public static IEnumerable<JObject> ToolDefinitions()
         {
@@ -39,7 +41,7 @@ namespace CodeAstrogator.Core
             {
                 ["name"] = ShowPath,
                 ["description"] =
-                    "Show the user a file or folder in the Code Astrogator chat in Visual Studio, as a card with an "
+                    "Show the user a file or folder in the Code Astrogator chat" + InHost + ", as a card with an "
                     + "Open button (a file opens in its default program, a folder in Windows Explorer). Use it when "
                     + "you want to point the user to something on disk they will likely want to open — a build "
                     + "output, a generated report, a log, an export folder. Use an absolute path. Not needed for "
@@ -60,7 +62,7 @@ namespace CodeAstrogator.Core
             {
                 ["name"] = ShowImage,
                 ["description"] =
-                    "Show the user an image file embedded in the Code Astrogator chat in Visual Studio (they can "
+                    "Show the user an image file embedded in the Code Astrogator chat" + InHost + " (they can "
                     + "click it to zoom). Use it when an image is the result or helps explain something — a "
                     + "screenshot, a rendered chart, a generated texture or diagram. Use an absolute path; "
                     + "PNG, JPEG, GIF, BMP, WebP, SVG, ICO or AVIF up to 16 MB.",
