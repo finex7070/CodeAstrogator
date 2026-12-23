@@ -47,6 +47,8 @@ flagged.
 & "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\TestWindow\vstest.console.exe" `
   CodeAstrogator.Tests\bin\Release\net472\CodeAstrogator.Tests.dll
 
+# Standalone app (built by the solution as well): Standalone\bin\<Configuration>\net10.0-windows10.0.19041.0\win-x64\CodeAstrogator.exe [folder]
+
 # Install: close VS, double-click bin\Release\net472\CodeAstrogator.vsix
 # (overinstalls the old version). Debugging: F5 → Experimental Instance.
 # Test the UI in isolation: open WebUI\index.html in the browser (mock adapter).
@@ -137,11 +139,67 @@ still holds**: measured at `tools/call` time, `old_string` was still on disk and
 - `WebUI/` — index.html / app.css / app.js / stage.js / seasons.js / qr.js (dependency-free; mock adapter when the
   host is missing; qr.js = own QR encoder for the remote link).
 
+## Standalone app and the host layer (2026-12-23)
+The same chat as a Windows program without Visual Studio, plus one release workflow for both.
+
+**Shared code, two hosts.** `Bridge/ChatHost` is the program around the chat as the bridge sees it: workspace, theme, editor,
+window, updates. It also holds the settings logic that used to live in the package. `Services/VsChatHost` is the extension's
+implementation (the code moved there unchanged from `CodeAstrogatorPackage`, `WebViewBridge` and the document tracker);
+`Standalone/StandaloneHost` is the app's. In the bridge the field is still called `_package`, to keep the diff small.
+- `Standalone/CodeAstrogator.Standalone.csproj` (net10.0-windows, WPF) **links** the shared files. Never copy one. New files in
+  `Core/`, `Bridge/`, `Options/` and `Services/` are picked up by glob; one that needs Visual Studio goes to `Services/Vs*.cs`
+  (excluded there) or into the csproj's `Exclude`.
+- `Standalone/VsShims.cs` rebuilds the few VS types the shared code uses by name (`ThreadHelper`, `DialogWindow`, `VsBrushes`,
+  `VsResourceKeys`), so the shared files need no `#if`. `Microsoft.VisualStudio.Threading` is a normal package and works
+  without VS. The only `#if` is in `WindowsToastNotifier`: .NET 5+ has no built-in WinRT, the types come from
+  `Microsoft.Windows.SDK.NET`.
+- `Core/AppInfo`: the program's name in texts and the data folder. The app uses `%LocalAppData%\CodeAstrogator.Standalone`, so
+  its chats, settings and checkpoints are separate from the extension's. Use `AppInfo.DataDir`, never the folder name.
+- The page gets `hostName` and `hasEditor` with `session.init`. Without an editor it hides both edit reviews and "Insert into
+  editor"; `ChatHost.ReviewEditsInEditor/-AtTurnEnd` are off there, whatever is saved.
+- The app's window has no controls of its own: the folder menu is the "Folder" section at the top of the gear popover. Contract:
+  host→web `folder.state { folder, recent[] }` (on `ready`, after a switch and on `folder.refresh`; the extension never sends it,
+  so the page shows no section there), web→host `folder.open { path? }` (none = folder dialog), `folder.newWindow`,
+  `folder.reveal`. Ctrl+O and Ctrl+Shift+N are handled by the page (by WPF only on the start page).
+- Debug builds take another data folder from the `CODEASTROGATOR_DATA` environment variable — use it for tests.
+- Settings: `AstrogatorSettingsStore` works on an `ISettingsBackend` (`VsSettingsBackend` / `JsonSettingsBackend`, a JSON file
+  with a named lock and the same merge between windows).
+
+**The app.** One process per window, one window per folder (`FolderClaim`, a named event: two windows on a folder would save the
+same history over each other). Files open through `EditorCommand` (setting "Your editor"; default VS Code, else Notepad): started
+directly, never through a shell, and `.cmd`/`.bat` are refused, because the file name comes from the model.
+
+**Installer and updates (Velopack).** The package id `CodeAstrogatorApp` is also the install folder under `%LocalAppData%`, and
+uninstalling deletes that folder: it must never be the name of a data folder. An update is downloaded in the background and
+installed when the **last** window closes, or by "Restart now", which refuses while another window is open (installing ends every
+process of the program). Auto-apply on start is off for the same reason. Checked on 2026-12-23 with local 2.0.1 → 2.0.2 packages:
+install, banner, restart with the same folder and chat, two windows, portable build, uninstall (chats stay). **Not checked yet:**
+the download from a real GitHub release (needs two releases that contain the app). Nothing is signed, so SmartScreen warns.
+
+**Release (`.github/workflows/release.yml`).** A tag `v<version>` on `main` builds and tests the extension, builds the app and
+publishes both in one release; the text is the version's CHANGELOG section. It fails when the tag, the manifest version or the
+changelog don't fit together. The release stays a draft until all files are attached, because both updaters read
+`/releases/latest`. `releases.win.json` and the `.nupkg` must keep their names (the app's updater reads them). Keep `VPK_VERSION`
+in step with the Velopack package. A push that changes the workflow file runs everything except the release.
+
+**Visual Studio Marketplace (job `marketplace`, 2.0.2, user request).** After the GitHub release, `VsixPublisher.exe publish -oidc`
+uploads the same `.vsix`. This is *Trusted Publishing* (Microsoft, October 2026): the job proves its repository and workflow to the
+Marketplace, so there is **no token or secret** — don't add a personal access token. It needs a policy once, at
+marketplace.visualstudio.com/manage → publisher CodeAstrogator → Trusted Publishing: owner `finex7070`, repository
+`CodeAstrogator`, workflow `release.yml`, no environment. Renaming the workflow file or the repository breaks it.
+- `vs-publish.json` describes the store page. `publisher` + `internalName` (`CodeAstrogator.code-astrogator`, the address of the
+  listing) must stay as they are, or it is no longer the same listing. Its editor schema rejects the hyphen; the store has it.
+- The upload takes the page text from `marketplace-overview.md` and name, description and tags from the vsixmanifest, so
+  change those files and not the page in the browser.
+- The GitHub release is already out at that point. If the job fails: fix the cause, then "Re-run failed jobs".
+- **Checked locally (no upload):** the manifest passes the tool's own validation, which then stops at the missing GitHub
+  identity. **Not checked yet:** a real upload.
+
 ## Notice/announcement + update banner (2026-06-10, generalized + remote-gated + update check 2026-06-16)
 - **What:** Generic notice bar **below the header** (`#notice-banner` in `index.html`,
   `.notice-banner` in `app.css`): info icon + title + Markdown content + ✕ button. **Content and
   on/off come from a file delivered via GitHub raw** — no longer hardcoded.
-- **notice.json (repo root, delivered via GitHub raw) — exactly 5 values:**
+- **notice.json (repo root, delivered via GitHub raw) — two blocks, `extension` and `standalone`, with the same 5 values:**
   - `enabled` (bool) — master switch.
   - `from` (ISO date+time or empty) — from when to show.
   - `to` (ISO date+time or empty) — until when to show.
@@ -151,6 +209,10 @@ still holds**: measured at `tools/call` time, `old_string` was still on disk and
   installed extensions — **without a VSIX release**. URL hardcoded as `NOTICE_SOURCE_URL` in `app.js`
   (`raw.githubusercontent.com/finex7070/CodeAstrogator/master/notice.json`; raw sends
   `Access-Control-Allow-Origin: *`, CORS fetch ok). There is **no** bundled notice.json anymore.
+- **Per program (2.0.2, user request):** each program shows only its own block (`noticeForHost` in `app.js`); a missing block
+  or `"enabled": false` = nothing. The same announcement in both = the same text in both blocks.
+  **Extensions up to 2.0.1 read the five values from the top level of the file**, so with the two blocks they show nothing. To
+  reach them as well, repeat the values at the top level; newer versions ignore them there.
 - **Update banner (parallel, 2026-06-16):** Second, independent banner (`#update-banner`, class
   `notice-banner update-banner`) **directly below** the announcement banner — **both visible at the
   same time**. Source: **GitHub Releases API** (`UPDATE_SOURCE_URL` =
@@ -3167,6 +3229,12 @@ card** ("Accept all" / "Open in editor" / "Reject all") instead of the inline di
   submit jumps back to page 1 with the warning. Answered/history cards keep the pager when expanded (tabs
   stay clickable; the head click only toggles collapse). Single-question cards are unchanged. Verified in
   `index.html` via DevTools (tabs, counter, Next→Submit, ✓ marking, expanded history card paging).
+- **✕ cancels the question (2.0.2, user request):** `.q-cancel` in the card's header → **`question.cancel {requestId}`** →
+  `HandleQuestionCancel`: denies the prompt with "The user cancelled the question…", records the card with
+  `status: "cancelled"` and empty `answers` (history: "Cancelled — no answer") and then stops the turn exactly like
+  `turn.stop` (`StopTurnByUser`, so background commands of the turn end, too). Only denying is not enough: Claude would
+  carry on without the answer and the composer would stay in "queue" mode. The page focuses the input; a queued prompt
+  stays there, as after Stop. Ctrl+. focuses the first control of the card's body, never the ✕.
 - **Modes:** works in **"Ask", "Auto-accept" AND "Plan"** — the hook is wired for all modes except
   `bypass` (`ClaudeSessionService`, `PermissionMode != "bypass"`); AskUserQuestion is
   not an edit, so it prompts even with acceptEdits, and in Plan empirically confirmed (CLI 2.1.165: the hook

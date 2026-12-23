@@ -1,7 +1,21 @@
 {
   "enabled": true,
-  "from": "2026-07-13T00:00:00Z",
-  "to": "2026-07-20T23:59:59Z",
-  "title": "CodeAstrogator is now on the Marketplace! 🎉",
-  "content": "CodeAstrogator is now available on the [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=CodeAstrogator.code-astrogator). If you enjoy it, please leave a ⭐ rating & review — it really helps!"
+  "from": "",
+  "to": "2026-12-31T23:59:59",
+  "title": "Code Astrogator is now also a standalone app! 🚀",
+  "content": "The same chat, without Visual Studio: get the installer or the portable version for Windows from the [latest release](https://github.com/finex7070/CodeAstrogator/releases/latest).",
+  "extension": {
+    "enabled": true,
+    "from": "",
+    "to": "2026-12-31T23:59:59",
+    "title": "Code Astrogator is now also a standalone app! 🚀",
+    "content": "The same chat, without Visual Studio: get the installer or the portable version for Windows from the [latest release](https://github.com/finex7070/CodeAstrogator/releases/latest)."
+  },
+  "standalone": {
+    "enabled": true,
+    "from": "",
+    "to": "",
+    "title": "Enjoying Code Astrogator?",
+    "content": "Give it a ⭐ on [GitHub](https://github.com/finex7070/CodeAstrogator) — it really helps!"
+  }
 }

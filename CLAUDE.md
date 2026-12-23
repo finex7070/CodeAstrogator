@@ -1,6 +1,7 @@
 # CodeAstrogator — Claude Code Chat für Visual Studio 2026
 
-VSIX-Extension (VSSDK in-process, net472, ein Projekt): Chat-Tool-Window auf WebView2-Basis,
+VSIX-Extension (VSSDK in-process, net472) **und Standalone-App** (`Standalone/`, .NET 10 + WPF, derselbe Code per Link —
+s. NOTES „Standalone app and the host layer“): Chat-Tool-Window auf WebView2-Basis,
 das die **Claude Code CLI** integriert (`claude -p --input-format stream-json --output-format stream-json`,
 ein Prozess pro Turn, Prompt als eine User-Message via stdin) plus **MCP-Permission-Hook** (`--permission-prompt-tool` → in-process
 Localhost-MCP-Server für interaktive Diff-Approvals). Der frühere persistente bidirektionale Modus
@@ -29,6 +30,7 @@ freigegeben, Prozess + stdin bleiben offen, der nächste Prompt geht in denselbe
 node --check WebUI\app.js   # nach jeder JS-Änderung (analog für WebUI\stage.js, WebUI\seasons.js und WebUI\qr.js)
 ```
 Install: VS schließen → `bin\Release\net472\CodeAstrogator.vsix` doppelklicken.
+Standalone: `Standalone\bin\<Config>\net10.0-windows10.0.19041.0\win-x64\CodeAstrogator.exe [Ordner]` (baut die Solution mit).
 UI isoliert testen: `WebUI\index.html` im Browser (Mock-Adapter simuliert komplette Turns).
 
 ## Versionierung (Version lebt in `source.extension.vsixmanifest`, `<Identity … Version="x.y.z">`)
@@ -57,8 +59,15 @@ Antwort pushen. Erst nach der Antwort ausführen.
 Der **User** mergt `develope → main` und veröffentlicht das Release, **wenn er es für reif hält** —
 **niemals eigenmächtig nach `main` mergen oder ein Release veröffentlichen.** Nicht ungefragt einen
 PR anlegen; nur auf ausdrücklichen Wunsch.
+**Ein Tag `v<Version>` auf `main` veröffentlicht das Release automatisch** (`.github/workflows/release.yml`, Extension + App,
+danach Upload der VSIX in den VS Marketplace per Trusted Publishing, `vs-publish.json`)
+— deshalb auch **niemals eigenmächtig einen `v*`-Tag anlegen oder pushen.**
 
 ## Architektur in einem Satz je Schicht
+**`Bridge/ChatHost.cs`** = das Programm um den Chat (Workspace, Editor, Theme, Updates, Settings-Logik) mit zwei
+Implementierungen: `Services/VsChatHost` (Extension) und `Standalone/StandaloneHost` (App). VS-APIs nur in
+`Services/Vs*.cs`, `Editor/`, `ToolWindows/ClaudeChatWindow.cs` und im Package — sonst baut die App nicht mehr.
+Datenordner immer über `Core/AppInfo.DataDir`.
 `WebUI/` (single-page, dependency-frei, §3-Nachrichten-Kontrakt) ↔ `Bridge/WebViewBridge.cs`
 (Kontrakt host-seitig, UI-Thread-Marshaling, alles was die Chats teilen; **`Bridge/ChatPlaces.cs`** = Leiste/Verlauf/Archiv) + **`Bridge/ChatSession.cs`**
 (ein Chat der Header-Leiste, bis zu 10; Nachrichten tragen `tab` — s. NOTES „Chat tabs"; ausgelagert und ohne VS testbar:
@@ -87,10 +96,12 @@ RemoteControlHost, CliSessionReader) — daneben `Services/`
   headless `-p`-Turns — 3× gegen CLI 2.1.178 verifiziert). Nicht erneut untersuchen.
 
 ## Stolperfallen
+- **Velopack-Paket-ID `CodeAstrogatorApp` nie ändern:** Sie ist der Installationsordner unter `%LocalAppData%`, den die
+  Deinstallation komplett löscht — mit `CodeAstrogator` wären die Daten der Extension weg.
 - Nach UI-Änderungen VSIX neu bauen UND neu installieren (WebUI liegt in der VSIX).
 - `session.init` (host→web) leert die Transcript-Ansicht — immer VOR `transcript.load` senden.
 - `--resume`-Session-IDs nur bei `num_turns > 0` übernehmen (sonst „No conversation found").
-- Settings: lesen/schreiben über `AstrogatorSettingsStore` (klassischer **WritableSettingsStore**).
+- Settings: lesen/schreiben über `AstrogatorSettingsStore` (Extension: klassischer **WritableSettingsStore**, App: JSON-Datei).
   Die Unified-Settings-In-Proc-API (`VisualStudioExtensibility`) wurde entfernt — der Dienst
   wird in VS 2026 NICHT proffered (s. NOTES „Settings"). Settings-UI = `AstrogatorSettingsWindow`.
 - Defender-Fehlalarm auf `~/.claude/projects/**.jsonl` (Konversations-Logs, kein Code) ist

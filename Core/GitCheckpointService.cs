@@ -305,9 +305,7 @@ namespace CodeAstrogator.Core
         }
 
         /// <summary>Holds one shadow repo per workspace; the tests point it at a temp folder.</summary>
-        internal static string ReposRoot { get; set; } = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "CodeAstrogator", "Checkpoints");
+        internal static string ReposRoot { get; set; } = Path.Combine(AppInfo.DataDir, "Checkpoints");
 
         /// <summary>Base directory of the shadow repo for a solution (stable hash of its path).</summary>
         public static string GetRepoDir(string solutionDir)
@@ -1474,7 +1472,7 @@ namespace CodeAstrogator.Core
         {
             using (var gate = await LockRepoAsync(GetRepoDir(solutionDir)).ConfigureAwait(false))
                 return gate == null
-                    ? new RestoreResult { Error = "Another Visual Studio is using this workspace's checkpoints — nothing was changed. Try again in a moment." }
+                    ? new RestoreResult { Error = "Another " + AppInfo.HostName + " is using this workspace's checkpoints — nothing was changed. Try again in a moment." }
                     : await RestoreCoreAsync(solutionDir, sha, paths, safetyRefName, exact).ConfigureAwait(false);
         }
 

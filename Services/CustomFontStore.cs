@@ -17,8 +17,7 @@ namespace CodeAstrogator.Services
 
         public const string FileFilter = "Font files (*.ttf;*.otf;*.woff;*.woff2)|*.ttf;*.otf;*.woff;*.woff2";
 
-        public static string FontsDir => Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CodeAstrogator", "fonts");
+        public static string FontsDir => Path.Combine(Core.AppInfo.DataDir, "fonts");
 
         /// <summary>Copies a font into the store and returns its file name there (an existing file of the same
         /// name is replaced). Throws on a missing, oversized or unsupported file.</summary>

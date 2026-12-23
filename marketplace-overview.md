@@ -243,6 +243,13 @@ each skill may do, and add, check or reject MCP servers, all through the officia
 2. **Restart Visual Studio** to complete the installation.
 3. Show the panel via **View → Other Windows → Code Astrogator**.
 
+### Also without Visual Studio
+
+Code Astrogator is also available as a **standalone Windows app**: the same chat in its own window, for any project
+folder. Get the installer or the portable version from the
+[latest release](https://github.com/finex7070/CodeAstrogator/releases/latest). Inline review in the code editor is only
+part of the extension. You can use both side by side.
+
 ## Getting started
 
 1. If the Claude Code CLI is not signed in yet, the panel shows a **Sign in** button (see

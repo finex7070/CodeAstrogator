@@ -104,9 +104,7 @@ namespace CodeAstrogator.Core
 
                 try
                 {
-                    var dir = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                        "CodeAstrogator");
+                    var dir = AppInfo.DataDir;
                     Directory.CreateDirectory(dir);
                     var path = Path.Combine(dir, "no-hooks-settings.json");
                     if (!File.Exists(path))

@@ -60,8 +60,11 @@ namespace CodeAstrogator.ToolWindows
             _bridge?.FocusComposer();
         }
 
+        /// <summary>A turn runs in one of the chats (closing would end it). UI thread.</summary>
+        internal bool HasRunningTurn => _bridge?.HasRunningTurn == true;
+
         /// <summary>Called by the tool window pane once the package is available.</summary>
-        public void Initialize(CodeAstrogatorPackage package)
+        internal void Initialize(ChatHost package)
         {
             if (_initialized)
                 return;
@@ -69,7 +72,7 @@ namespace CodeAstrogator.ToolWindows
             StartWebView(package);
         }
 
-        private void StartWebView(CodeAstrogatorPackage package)
+        private void StartWebView(ChatHost package)
         {
             package.JoinableTaskFactory.RunAsync(async () =>
             {
@@ -88,7 +91,7 @@ namespace CodeAstrogator.ToolWindows
         }
 
         /// <summary>Replaces the panel by the reason and a retry button (else only a VS restart would bring it back).</summary>
-        private void ShowFailure(CodeAstrogatorPackage package, string message)
+        private void ShowFailure(ChatHost package, string message)
         {
             var retry = new Button
             {
@@ -108,7 +111,7 @@ namespace CodeAstrogator.ToolWindows
         }
 
         /// <summary>A fresh WebView2 in place of a dead one. The bridge — chat tabs, running turns — stays.</summary>
-        private void RecreateWebView(CodeAstrogatorPackage package)
+        private void RecreateWebView(ChatHost package)
         {
             if (_disposed)
                 return;
@@ -123,7 +126,7 @@ namespace CodeAstrogator.ToolWindows
 
         /// <summary>A WebView2 process ended. Without this the panel stays blank until VS restarts, while a turn may be
         /// waiting for an answer in it. GPU/utility processes are restarted by WebView2 itself.</summary>
-        private void OnProcessFailed(CodeAstrogatorPackage package, CoreWebView2 core, CoreWebView2ProcessFailedKind kind)
+        private void OnProcessFailed(ChatHost package, CoreWebView2 core, CoreWebView2ProcessFailedKind kind)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             if (kind != CoreWebView2ProcessFailedKind.BrowserProcessExited
@@ -157,13 +160,11 @@ namespace CodeAstrogator.ToolWindows
             }).Task.Forget();
         }
 
-        private async Task InitializeWebViewAsync(CodeAstrogatorPackage package)
+        private async Task InitializeWebViewAsync(ChatHost package)
         {
             await package.JoinableTaskFactory.SwitchToMainThreadAsync();
 
-            var userDataFolder = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "CodeAstrogator", "WebView2");
+            var userDataFolder = Path.Combine(Core.AppInfo.DataDir, "WebView2");
             Directory.CreateDirectory(userDataFolder);
 
             TrySetLoaderDllFolderPath();

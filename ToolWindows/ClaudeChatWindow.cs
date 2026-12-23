@@ -26,7 +26,7 @@ namespace CodeAstrogator.ToolWindows
         {
             base.Initialize();
             if (Package is CodeAstrogatorPackage package)
-                _control.Initialize(package);
+                _control.Initialize(package.Host);
         }
 
         /// <summary>Resolves with the chat bridge once the WebView2 has initialized — used by the

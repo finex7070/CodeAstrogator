@@ -157,10 +157,7 @@ namespace CodeAstrogator.Core
         }
 
         /// <summary>Local cache path (<c>%LocalAppData%\CodeAstrogator\models.json</c>).</summary>
-        public static string CachePath => Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "CodeAstrogator",
-            CatalogFileName);
+        public static string CachePath => Path.Combine(AppInfo.DataDir, CatalogFileName);
 
         /// <summary>
         /// Refreshes the catalog: merge defaults into the cache, probe what the installed CLI has not

@@ -1,0 +1,156 @@
+# Builds the Visual Studio extension and the standalone app and publishes both in one GitHub release.
+#
+# A release starts with a version tag on main (v2.1.0). The tag has to match the version in
+# source.extension.vsixmanifest, and CHANGELOG.md needs a section for it — that section becomes the release text.
+# The release is a draft until every file is attached: the extension's updater and the app's updater read the newest
+# published release and must never find one without their file.
+#
+# After that the extension also goes to the Visual Studio Marketplace, with vs-publish.json and marketplace-overview.md
+# as its store page. No secret is involved: the Marketplace trusts this workflow through a "Trusted Publishing" policy
+# (marketplace.visualstudio.com/manage, publisher CodeAstrogator; repository finex7070/CodeAstrogator, workflow
+# release.yml). If only that job fails, fix the cause and use "Re-run failed jobs": the GitHub release stays as it is.
+#
+# A push that changes this file (any branch) and a manual start run the same builds and tests, without a release.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+    branches: ['**']
+    paths: ['.github/workflows/release.yml'] # not evaluated for tags
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  VPK_VERSION: 1.2.161 # = the Velopack package in Standalone/CodeAstrogator.Standalone.csproj
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  DOTNET_NOLOGO: 1
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Version and release notes
+        id: version
+        run: |
+          version=$(grep -oP '<Identity [^>]*Version="\K[^"]+' source.extension.vsixmanifest)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          awk -v v="$version" 'index($0, "## [") == 1 { on = index($0, "## [" v "]") == 1; next } on' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md || { echo "::error::CHANGELOG.md has no section for $version"; exit 1; }
+      - name: The tag fits the version and is on main
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          [ "$TAG" = "v$VERSION" ] || { echo "::error::Tag $TAG, but the manifest says $VERSION"; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::$TAG is not on main"; exit 1; }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: notes
+          path: notes.md
+
+  extension:
+    needs: check
+    runs-on: windows-2025-vs2026
+    steps:
+      - uses: actions/checkout@v7
+      - uses: microsoft/setup-msbuild@v3
+      - name: Build
+        run: |
+          msbuild CodeAstrogator.csproj /t:Restore,Build /p:Configuration=Release /v:m /nologo
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          msbuild CodeAstrogator.Tests\CodeAstrogator.Tests.csproj /t:Restore,Build /p:Configuration=Release /v:m /nologo
+      - name: Test
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          & "$vs\Common7\IDE\CommonExtensions\Microsoft\TestWindow\vstest.console.exe" CodeAstrogator.Tests\bin\Release\net472\CodeAstrogator.Tests.dll
+      - name: The Marketplace tool supports trusted publishing # found out here, not after the release is out
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $help = & "$vs\VSSDK\VisualStudioIntegration\Tools\Bin\VsixPublisher.exe" publish 2>&1 | Out-String
+          if ($help -notmatch '-oidc') { Write-Output "::error::VsixPublisher.exe has no -oidc option"; exit 1 }
+          exit 0 # without arguments the tool itself reports an error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: extension
+          path: bin/Release/net472/CodeAstrogator.vsix
+          if-no-files-found: error
+
+  app:
+    needs: check
+    runs-on: windows-2025-vs2026
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: dotnet publish Standalone/CodeAstrogator.Standalone.csproj -c Release --self-contained true -p:PublishReadyToRun=true -o publish
+      - name: Installer
+        run: |
+          dotnet tool install vpk --version $env:VPK_VERSION --tool-path tools
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # The package id is also the install folder under %LocalAppData%, which uninstalling deletes. It must never be
+          # "CodeAstrogator" or "CodeAstrogator.Standalone": those hold the chats and settings.
+          tools\vpk pack --packId CodeAstrogatorApp --packVersion $env:VERSION --packDir publish --mainExe CodeAstrogator.exe `
+            --packTitle "Code Astrogator" --packAuthors "Code Astrogator" --icon Standalone\app.ico --framework webview2 --outputDir out
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # The updater needs releases.win.json and the .nupkg under their own names; the other two are for people.
+          New-Item -ItemType Directory upload | Out-Null
+          Move-Item out\CodeAstrogatorApp-win-Setup.exe upload\CodeAstrogator-Setup.exe
+          Move-Item out\CodeAstrogatorApp-win-Portable.zip upload\CodeAstrogator-Portable.zip
+          Move-Item out\releases.win.json, out\*-full.nupkg upload
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app
+          path: upload
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [check, extension, app]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+      - name: Publish
+        run: |
+          gh release create "$TAG" --verify-tag --draft --title "Code Astrogator $VERSION" --notes-file files/notes/notes.md \
+            files/extension/* files/app/*
+          gh release edit "$TAG" --draft=false --latest
+
+  marketplace:
+    needs: release
+    runs-on: windows-2025-vs2026
+    permissions:
+      contents: read
+      id-token: write # proves to the Marketplace which repository and workflow this is
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: extension
+          path: files
+      - name: Publish
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          & "$vs\VSSDK\VisualStudioIntegration\Tools\Bin\VsixPublisher.exe" publish -payload files\CodeAstrogator.vsix -publishManifest vs-publish.json -oidc
+          exit $LASTEXITCODE

@@ -2,47 +2,32 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using CodeAstrogator.Options;
-using Microsoft.VisualStudio.Settings;
-using Microsoft.VisualStudio.Shell;
-using Microsoft.VisualStudio.Shell.Settings;
 using Newtonsoft.Json;
 
 namespace CodeAstrogator.Services
 {
     /// <summary>
-    /// Persists <see cref="AstrogatorOptions"/> via the classic VS <see cref="WritableSettingsStore"/>
-    /// (always available in-process, no preview API). Replaces the Unified Settings in-proc
-    /// Extensibility API, whose <c>VisualStudioExtensibility</c> service is not proffered in
-    /// VS 2026 (see docs/NOTES.md). The settings UI is the host-side AstrogatorSettingsWindow.
+    /// Persists <see cref="AstrogatorOptions"/> in an <see cref="ISettingsBackend"/> (Visual Studio's settings store or
+    /// the standalone app's file). The settings UI is the host-side AstrogatorSettingsWindow.
     /// </summary>
     internal sealed class AstrogatorSettingsStore
     {
-        private const string Collection = "CodeAstrogator";
-        private readonly WritableSettingsStore _store;
+        private readonly ISettingsBackend _store;
         /// <summary>The values this instance last read or wrote (see <see cref="Write"/>). The defaults until the
         /// first read, so that a failed one doesn't end in overwriting everything with defaults.</summary>
         private Dictionary<string, object> _known = ToValues(new AstrogatorOptions());
 
-        private AstrogatorSettingsStore(WritableSettingsStore store) => _store = store;
-
-        /// <summary>Creates the store. Must be called on the UI thread.</summary>
-        public static AstrogatorSettingsStore Create(IServiceProvider serviceProvider)
-        {
-            ThreadHelper.ThrowIfNotOnUIThread();
-            var manager = new ShellSettingsManager(serviceProvider);
-            var store = manager.GetWritableSettingsStore(SettingsScope.UserSettings);
-            if (!store.CollectionExists(Collection))
-                store.CreateCollection(Collection);
-            return new AstrogatorSettingsStore(store);
-        }
+        public AstrogatorSettingsStore(ISettingsBackend store) => _store = store;
 
         /// <summary>Reads all values into a fresh snapshot, falling back to the defaults.</summary>
         public AstrogatorOptions Read()
         {
+            _store.Refresh();
             var d = new AstrogatorOptions(); // property initializers define the defaults
             var options = new AstrogatorOptions
             {
                 ClaudeExecutablePath = GetString(nameof(AstrogatorOptions.ClaudeExecutablePath), d.ClaudeExecutablePath),
+                EditorCommand = GetString(nameof(AstrogatorOptions.EditorCommand), d.EditorCommand),
                 DefaultModel = GetString(nameof(AstrogatorOptions.DefaultModel), d.DefaultModel),
                 DefaultEffortString = GetString(nameof(AstrogatorOptions.DefaultEffortString), d.DefaultEffortString),
                 UltracodeEnabled = GetBool(nameof(AstrogatorOptions.UltracodeEnabled), d.UltracodeEnabled),
@@ -110,30 +95,35 @@ namespace CodeAstrogator.Services
         /// </summary>
         public void Write(AstrogatorOptions o)
         {
-            if (!_store.CollectionExists(Collection))
-                _store.CreateCollection(Collection);
             var values = ToValues(o);
-            foreach (var change in Changes(_known, values, GetStoredList,
-                name => _store.PropertyExists(Collection, name)))
+            _store.Update(() =>
             {
-                switch (change.Value)
+                foreach (var change in Changes(_known, values, GetStoredList, _store.Exists))
                 {
-                    case bool flag: _store.SetBoolean(Collection, change.Key, flag); break;
-                    case int number: _store.SetInt32(Collection, change.Key, number); break;
-                    case List<string> list: _store.SetString(Collection, change.Key, JsonConvert.SerializeObject(list)); break;
-                    default: _store.SetString(Collection, change.Key, (string)change.Value); break;
+                    switch (change.Value)
+                    {
+                        case bool flag: _store.SetBool(change.Key, flag); break;
+                        case int number: _store.SetInt(change.Key, number); break;
+                        case List<string> list: _store.SetString(change.Key, JsonConvert.SerializeObject(list)); break;
+                        default: _store.SetString(change.Key, (string)change.Value); break;
+                    }
                 }
-            }
+            });
             // our own view, not the merged one: the next comparison has to find only what changes here
             _known = values;
         }
 
         /// <summary>The fonts any window has in its list — their files must stay.</summary>
-        public List<string> StoredCustomFonts() => GetPatterns(nameof(AstrogatorOptions.CustomFonts), new List<string>());
+        public List<string> StoredCustomFonts()
+        {
+            _store.Refresh();
+            return GetPatterns(nameof(AstrogatorOptions.CustomFonts), new List<string>());
+        }
 
         /// <summary>The auto-approve patterns as saved right now, also by other windows.</summary>
         public List<string> RefreshAutoApprovePatterns()
         {
+            _store.Refresh();
             var patterns = GetPatterns(nameof(AstrogatorOptions.AutoApprovePatterns), new List<string>());
             _known[nameof(AstrogatorOptions.AutoApprovePatterns)] = new List<string>(patterns);
             return patterns;
@@ -174,6 +164,7 @@ namespace CodeAstrogator.Services
         internal static Dictionary<string, object> ToValues(AstrogatorOptions o) => new Dictionary<string, object>
         {
             [nameof(AstrogatorOptions.ClaudeExecutablePath)] = o.ClaudeExecutablePath ?? "",
+            [nameof(AstrogatorOptions.EditorCommand)] = o.EditorCommand ?? "",
             [nameof(AstrogatorOptions.DefaultModel)] = o.DefaultModel ?? "",
             [nameof(AstrogatorOptions.DefaultEffortString)] = o.DefaultEffortString ?? "high",
             [nameof(AstrogatorOptions.UltracodeEnabled)] = o.UltracodeEnabled,
@@ -230,26 +221,19 @@ namespace CodeAstrogator.Services
                 : GetPatterns(name, new List<string>());
 
         private List<string> GetCheckpointExtensions(AstrogatorOptions defaults) =>
-            _store.PropertyExists(Collection, nameof(AstrogatorOptions.CheckpointExtensions))
+            _store.Exists(nameof(AstrogatorOptions.CheckpointExtensions))
                 ? AstrogatorOptions.UpgradeDefaultExtensions( // an untouched pre-1.0.1 default gains the media types
                     AstrogatorOptions.NormalizeExtensions(
-                        ParsePatterns(_store.GetString(Collection, nameof(AstrogatorOptions.CheckpointExtensions), ""))),
+                        ParsePatterns(_store.GetString(nameof(AstrogatorOptions.CheckpointExtensions), ""))),
                     GetBool(nameof(AstrogatorOptions.CheckpointExtensionsAreWhitelist), defaults.CheckpointExtensionsAreWhitelist))
                 : defaults.CheckpointExtensions;
 
-        private string GetString(string name, string fallback) =>
-            _store.PropertyExists(Collection, name) ? _store.GetString(Collection, name, fallback) : fallback;
-
-        private bool GetBool(string name, bool fallback) =>
-            _store.PropertyExists(Collection, name) ? _store.GetBoolean(Collection, name, fallback) : fallback;
-
-        private int GetInt(string name, int fallback) =>
-            _store.PropertyExists(Collection, name) ? _store.GetInt32(Collection, name, fallback) : fallback;
+        private string GetString(string name, string fallback) => _store.GetString(name, fallback);
+        private bool GetBool(string name, bool fallback) => _store.GetBool(name, fallback);
+        private int GetInt(string name, int fallback) => _store.GetInt(name, fallback);
 
         private List<string> GetPatterns(string name, List<string> fallback) =>
-            _store.PropertyExists(Collection, name)
-                ? ParsePatterns(_store.GetString(Collection, name, ""))
-                : fallback;
+            _store.Exists(name) ? ParsePatterns(_store.GetString(name, "")) : fallback;
 
         /// <summary>Parses the stored pattern value. New format = JSON array; the legacy
         /// newline-separated string is still accepted so existing settings keep working.</summary>

@@ -8,12 +8,7 @@ using CodeAstrogator.Core;
 using CodeAstrogator.Core.EditReview;
 using CodeAstrogator.Options;
 using CodeAstrogator.Services;
-using EnvDTE;
-using EnvDTE80;
-using Microsoft.VisualStudio;
-using Microsoft.VisualStudio.PlatformUI;
 using Microsoft.VisualStudio.Shell;
-using Microsoft.VisualStudio.Shell.Interop;
 using Microsoft.VisualStudio.Threading;
 using Microsoft.Web.WebView2.Core;
 using Newtonsoft.Json.Linq;
@@ -34,7 +29,7 @@ namespace CodeAstrogator.Bridge
     internal sealed partial class WebViewBridge : IDisposable
     {
         private CoreWebView2 _webView; // replaced after a browser-process crash (AttachWebView)
-        private readonly CodeAstrogatorPackage _package;
+        private readonly ChatHost _package; // the program around the chat (Visual Studio or the standalone app)
         private readonly SessionHistoryStore _history;
         // The chat tabs (strip order) and the one on screen. Shared things that concern "the chat" (a system note
         // from the host, the active editor file, Remote Control from the header) go to the active tab.
@@ -51,7 +46,6 @@ namespace CodeAstrogator.Bridge
         private const int UsageRefreshIntervalMs = 60 * 1000; // every minute (also while a turn runs)
         private JArray? _slashCommands;       // CLI-reported slash commands (system/init)
         private bool _workspaceSwitchPending; // the solution/folder changed during a turn/remote session → switch after
-        private readonly ActiveDocumentTracker _activeDocs; // active editor tab → auto-reference
         // "Notify me" (opt-in): Windows notifications at turn end and for prompts that wait for the user (shared by
         // the tabs; the tags are made unique per tab by the tab).
         private readonly WindowsToastNotifier _toasts;
@@ -59,7 +53,7 @@ namespace CodeAstrogator.Bridge
         private readonly AuthController _auth;    // sign in / out of the Claude CLI (auth.* messages)
         // ── file checkpoints (rewind) — one service for all tabs (shadow repo per workspace) ──
         private readonly GitCheckpointService _checkpoints = new GitCheckpointService();
-        private readonly EditReviewController _editReview; // inline edit-review adornments (opt-in)
+        private readonly IEditReviewEditor _editReview; // inline edit-review adornments (opt-in)
 
         /// <summary>Checkpoint bookkeeping for the turn currently running.</summary>
         private sealed class CheckpointTurnState
@@ -87,7 +81,7 @@ namespace CodeAstrogator.Bridge
             public EditReviewSession? Review; // set when this edit is reviewed in the editor (opt-in)
         }
 
-        public WebViewBridge(CoreWebView2 webView, CodeAstrogatorPackage package)
+        public WebViewBridge(CoreWebView2 webView, ChatHost package)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             _webView = webView;
@@ -101,26 +95,23 @@ namespace CodeAstrogator.Bridge
                 error => PostNotify("Windows notification could not be shown: " + error, "warning"));
             // Inline edit-review (opt-in): opens edited files with a red/green diff + per-hunk
             // Accept/Reject; calls FinalizeEditReview of the tab that asked once every hunk in a request is decided.
-            _editReview = new EditReviewController(_package,
+            _editReview = _package.CreateEditReview(
                 requestId => _tabs.FirstOrDefault(tab => tab.HasPendingRequest(requestId))?.FinalizeEditReview(requestId));
             _history = SessionHistoryStore.LoadFrom(
                 SessionHistoryStore.GetHistoryPath(package.GetSolutionDirectory()));
 
-            _activeDocs = new ActiveDocumentTracker(package);
-            _activeDocs.ActiveDocumentChanged += OnActiveDocumentChanged;
+            _package.StartWatching();
+            _package.ActiveDocumentChanged += OnActiveDocumentChanged;
 
             _active = AddTab();
 
             // The history belongs to the open solution/folder. After a VS restart the tool window is often created
             // before the solution has finished loading (→ "global" history) — follow the workspace when it opens or
             // closes instead of staying on the store picked here (see CheckWorkspaceSwitch).
-            Microsoft.VisualStudio.Shell.Events.SolutionEvents.OnAfterOpenSolution += OnWorkspaceOpenedOrClosed;
-            Microsoft.VisualStudio.Shell.Events.SolutionEvents.OnAfterCloseSolution += OnWorkspaceOpenedOrClosed;
-            Microsoft.VisualStudio.Shell.Events.SolutionEvents.OnAfterOpenFolder += OnWorkspaceOpenedOrClosed;
-            Microsoft.VisualStudio.Shell.Events.SolutionEvents.OnAfterCloseFolder += OnWorkspaceOpenedOrClosed;
+            _package.WorkspaceChanged += OnWorkspaceChanged;
 
             _webView.WebMessageReceived += OnWebMessageReceived;
-            VSColorTheme.ThemeChanged += OnVsThemeChanged;
+            _package.ThemeChanged += OnHostThemeChanged;
             _package.OptionsChanged += OnOptionsChanged;
             _package.ManualCheckRequested += OnManualCheckRequested;
 
@@ -152,15 +143,12 @@ namespace CodeAstrogator.Bridge
                 return;
             _disposed = true;
             _usageTimer?.Dispose();
-            VSColorTheme.ThemeChanged -= OnVsThemeChanged;
+            _package.ThemeChanged -= OnHostThemeChanged;
             _package.OptionsChanged -= OnOptionsChanged;
             _package.ManualCheckRequested -= OnManualCheckRequested;
-            _activeDocs.ActiveDocumentChanged -= OnActiveDocumentChanged;
-            _activeDocs.Dispose();
-            Microsoft.VisualStudio.Shell.Events.SolutionEvents.OnAfterOpenSolution -= OnWorkspaceOpenedOrClosed;
-            Microsoft.VisualStudio.Shell.Events.SolutionEvents.OnAfterCloseSolution -= OnWorkspaceOpenedOrClosed;
-            Microsoft.VisualStudio.Shell.Events.SolutionEvents.OnAfterOpenFolder -= OnWorkspaceOpenedOrClosed;
-            Microsoft.VisualStudio.Shell.Events.SolutionEvents.OnAfterCloseFolder -= OnWorkspaceOpenedOrClosed;
+            _package.ActiveDocumentChanged -= OnActiveDocumentChanged;
+            _package.WorkspaceChanged -= OnWorkspaceChanged;
+            _package.StopWatching();
             try { _webView.WebMessageReceived -= OnWebMessageReceived; }
             catch { /* its browser process is gone — nothing to detach from */ }
             foreach (var tab in _tabs)
@@ -222,6 +210,7 @@ namespace CodeAstrogator.Bridge
             {
                 case "ready":
                     CheckWorkspaceSwitch(); // the solution may have opened before the events were wired
+                    SendFolderState();
                     SendTheme();
                     SendFontState();
                     SendAppearanceState();
@@ -370,7 +359,12 @@ namespace CodeAstrogator.Bridge
                     _package.GetOptions().LastSeenVersion = msg.Value<string>("version") ?? GetInstalledVersion();
                     _package.SaveOptions();
                     break;
+                case "folder.refresh": // the gear menu opened: another window may have opened folders meanwhile
+                    SendFolderState();
+                    break;
                 default:
+                    if (_package.HandleFolderMessage(msg))
+                        break;
                     if (!_auth.Handle(msg))  // sign in / out (auth.*)
                         _manage.Handle(msg); // "Plugins, skills & MCP" panel (manage.*)
                     break;
@@ -420,7 +414,7 @@ namespace CodeAstrogator.Bridge
             return ids;
         }
 
-        /// <summary>A toast was clicked (thread pool): bring Visual Studio and the chat window up and select the tab the
+        /// <summary>A toast was clicked (thread pool): bring the program and the chat window up and select the tab the
         /// toast belongs to (its tag is "p&lt;pid&gt;-&lt;tab&gt;-…", see ChatSession.ToastTag).</summary>
         private void OnToastActivated(string? scopedTag)
         {
@@ -445,6 +439,9 @@ namespace CodeAstrogator.Bridge
 
         /// <summary>The first tab also imports the remote sessions of chats no tab shows (ended while VS was closed).</summary>
         internal bool IsFirstTab(ChatSession tab) => _tabs.Count > 0 && _tabs[0] == tab;
+
+        /// <summary>A turn runs in one of the tabs.</summary>
+        internal bool HasRunningTurn => _tabs.Any(tab => tab.IsBusy);
 
         /// <summary>Signing out while a turn or a remote session runs would pull the login from under it.</summary>
         private string? SignOutBlockedReason()
@@ -482,10 +479,18 @@ namespace CodeAstrogator.Bridge
                 tab.SyncSessionSettingsFromOptions();
         }
 
-        private void OnWorkspaceOpenedOrClosed(object sender, EventArgs e)
+        private void OnWorkspaceChanged()
         {
-            ThreadHelper.ThrowIfNotOnUIThread(); // solution events arrive on the UI thread
+            ThreadHelper.ThrowIfNotOnUIThread();
             CheckWorkspaceSwitch();
+            SendFolderState();
+        }
+
+        private void SendFolderState()
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            if (_package.BuildFolderState() is { } state)
+                Post(state);
         }
 
         /// <summary>
@@ -544,7 +549,7 @@ namespace CodeAstrogator.Bridge
                 tab.Remote.TryAdopt();
             TidyUpChats(force: true);
             _chat.PostSystemNote(string.IsNullOrEmpty(dir)
-                ? "No solution or folder open — showing the chats that belong to no workspace"
+                ? "No folder open — showing the chats that belong to no workspace"
                 : "Showing the chats of " + System.IO.Path.GetFileName(dir!.TrimEnd('\\', '/')));
         }
 
@@ -984,9 +989,7 @@ namespace CodeAstrogator.Bridge
             if (image == null)
                 return null;
 
-            var dir = System.IO.Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "CodeAstrogator", "pasted");
+            var dir = System.IO.Path.Combine(AppInfo.DataDir, "pasted");
             System.IO.Directory.CreateDirectory(dir);
 
             var path = System.IO.Path.Combine(dir, "paste-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".png");
@@ -1001,8 +1004,7 @@ namespace CodeAstrogator.Bridge
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             // v1: attach the active document as context (folder picker comes later).
-            var dte = _package.GetDte();
-            var path = dte?.ActiveDocument?.FullName;
+            var path = _package.ActiveDocumentPath;
             if (string.IsNullOrEmpty(path))
                 return;
 
@@ -1098,9 +1100,7 @@ namespace CodeAstrogator.Bridge
             ThreadHelper.ThrowIfNotOnUIThread();
             try
             {
-                var dte = _package.GetDte();
-                if (dte?.ActiveDocument?.Selection is TextSelection selection)
-                    selection.Insert(text);
+                _package.InsertIntoEditor(text);
             }
             catch (Exception ex)
             {
@@ -1155,21 +1155,14 @@ namespace CodeAstrogator.Bridge
             }
             try
             {
-                if (line > 0 && OpenAtLine(path, line, column))
-                    return;
-                // LOGVIEWID_Primary lets VS pick the appropriate editor for the file type
-                // (text editor for code, notebook editor for .ipynb, …) instead of forcing
-                // the text view onto a file it has a real editor for.
-                VsShellUtilities.OpenDocument(_package, path, VSConstants.LOGVIEWID_Primary,
-                    out _, out _, out IVsWindowFrame frame);
-                frame?.Show();
+                _package.OpenDocument(path, line, column);
             }
             catch (Exception ex)
             {
                 // Files VS has no editor for (e.g. .exe/.dll or an unregistered binary type) can't be
                 // opened as a document — fall back to selecting the file in Windows Explorer.
                 if (!RevealInExplorer(path))
-                    PostNotify("Could not open the file in Visual Studio: " + ex.Message, autoCloseMs: 10000);
+                    PostNotify("Could not open the file in " + AppInfo.HostName + ": " + ex.Message, autoCloseMs: 10000);
             }
         }
 
@@ -1256,33 +1249,6 @@ namespace CodeAstrogator.Bridge
                 || !FileOpenRouter.HasDefaultProgram(System.IO.Path.GetExtension(path))
                 || !OpenWithDefaultProgram(path))
                 HandleOpenFile(path);
-        }
-
-        /// <summary>Opens a file in the text editor with the caret on a line (a "Foo.cs:42" link). False when VS has
-        /// no text view for it, so the caller opens it the normal way.</summary>
-        private bool OpenAtLine(string path, int line, int column)
-        {
-            ThreadHelper.ThrowIfNotOnUIThread();
-            try
-            {
-                VsShellUtilities.OpenDocument(_package, path, VSConstants.LOGVIEWID_TextView,
-                    out _, out _, out IVsWindowFrame frame);
-                var view = frame == null ? null : VsShellUtilities.GetTextView(frame);
-                if (view == null || view.GetBuffer(out var buffer) != VSConstants.S_OK || buffer == null)
-                    return false;
-                frame!.Show();
-                // the file may have changed since the answer was written
-                buffer.GetLineCount(out var lines);
-                var row = Math.Max(0, Math.Min(line, lines) - 1);
-                buffer.GetLengthOfLine(row, out var length);
-                view.SetCaretPos(row, Math.Max(0, Math.Min(column - 1, length)));
-                view.CenterLines(row, 1);
-                return true;
-            }
-            catch (Exception)
-            {
-                return false;
-            }
         }
 
         /// <summary>Opens <paramref name="path"/> with its registered default program. False when the
@@ -1423,7 +1389,7 @@ namespace CodeAstrogator.Bridge
             Post(msg);
         }
 
-        private void OnVsThemeChanged(ThemeChangedEventArgs e)
+        private void OnHostThemeChanged()
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             if (_package.GetOptions().ThemeModeString == "auto")
@@ -1474,28 +1440,9 @@ namespace CodeAstrogator.Bridge
         private (int top, int bottom)? GetActiveSelection()
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-            if (!_package.GetOptions().IncludeSelectedLines || string.IsNullOrEmpty(_activeDocs.CurrentPath))
-                return null;
-            try
-            {
-                var doc = _package.GetDte()?.ActiveDocument;
-                if (doc == null
-                    || !string.Equals(doc.FullName, _activeDocs.CurrentPath, StringComparison.OrdinalIgnoreCase)
-                    || doc.Selection is not EnvDTE.TextSelection sel || sel.IsEmpty)
-                {
-                    return null;
-                }
-                int top = sel.TopPoint.Line;
-                int bottom = sel.BottomPoint.Line;
-                // a selection ending at column 1 doesn't actually cover that last line
-                if (bottom > top && sel.BottomPoint.LineCharOffset == 1)
-                    bottom--;
-                return (top, bottom < top ? top : bottom);
-            }
-            catch
-            {
-                return null;
-            }
+            return _package.GetOptions().IncludeSelectedLines && !string.IsNullOrEmpty(_package.ActiveDocumentPath)
+                ? _package.GetActiveSelection()
+                : null;
         }
 
         // ── file checkpoints / rewind ─────────────────────────────────────────
@@ -1540,7 +1487,7 @@ namespace CodeAstrogator.Bridge
         private void SendTheme()
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-            Post(ThemeService.BuildThemeMessage(_package.GetOptions().ThemeModeString));
+            Post(_package.BuildThemeMessage(_package.GetOptions().ThemeModeString));
         }
 
 
@@ -1588,7 +1535,7 @@ namespace CodeAstrogator.Bridge
         /// Manual "Check now" from the settings window. The two banners are fetched by the WebUI (it
         /// owns their fetch, cache and rendering) → <c>check.run</c>, answered with <c>check.result</c>;
         /// the model catalog is the host's → forced refresh here. Either way the result goes back to
-        /// the window via <see cref="CodeAstrogatorPackage.ReportManualCheck"/>.
+        /// the window via <see cref="ChatHost.ReportManualCheck"/>.
         /// </summary>
         private void OnManualCheckRequested(string kind)
         {
@@ -1608,37 +1555,34 @@ namespace CodeAstrogator.Bridge
             }
         }
 
-        // ── auto-update (ExtensionUpdater) ───────────────────────────────────
+        // ── auto-update (ChatHost.CheckForUpdateAsync) ───────────────────────────────────
 
         /// <summary>On window open: a staged update shows its banner; an update applied since the last
         /// session is announced once and cleaned up.</summary>
         private void SendUpdateState()
         {
-            var installed = CodeAstrogatorPackage.InstalledVersion();
-            if (string.IsNullOrEmpty(installed))
-                return;
-            var applied = ExtensionUpdater.TakeAppliedUpdate(installed!);
+            var applied = _package.TakeAppliedUpdate();
             if (applied != null)
                 PostSystemNote("Code Astrogator was updated to " + applied + ".");
-            PostStagedUpdate(ExtensionUpdater.ReadPending(), installed!);
+            PostReadyUpdate(_package.GetReadyUpdate());
         }
 
-        private void PostStagedUpdate(PendingUpdate? pending, string installed)
+        private void PostReadyUpdate(ReadyUpdate? update)
         {
-            if (pending == null || !ExtensionUpdater.IsNewer(pending.Version, installed))
+            if (update == null)
                 return;
             Post(new JObject
             {
                 ["type"] = "update.staged",
-                ["version"] = pending.Version,
-                ["installed"] = installed,
-                ["url"] = pending.HtmlUrl ?? "",
+                ["version"] = update.Version,
+                ["installed"] = GetInstalledVersion(),
+                ["url"] = update.Url ?? "",
             });
         }
 
         /// <summary>
         /// With auto-update on: check the newest release (throttled to 3 h unless <paramref name="force"/>),
-        /// download + verify it, and show the "ready, installs when VS closes" banner. Off the UI thread.
+        /// download + verify it, and show the "ready, installs when the program closes" banner. Off the UI thread.
         /// </summary>
         private void RunAutoUpdateCheck(bool force)
         {
@@ -1653,44 +1597,36 @@ namespace CodeAstrogator.Bridge
             _package.JoinableTaskFactory.RunAsync(async () =>
             {
                 await TaskScheduler.Default;
-                var (id, installed) = CodeAstrogatorPackage.InstalledIdentity();
-                if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(installed))
-                    return;
                 var repo = ClaudeModelCatalog.ReadRepoConfig(extensionDir).Repo;
-                var result = await ExtensionUpdater.CheckAndStageAsync(repo, id!, installed!, force).ConfigureAwait(false);
-                if (result.Withdrawn && result.Staged == null)
+                var result = await _package.CheckForUpdateAsync(repo, force).ConfigureAwait(false);
+                if (result == null)
+                    return;
+                if (result.Withdrawn)
                     Post(new JObject { ["type"] = "update.staged", ["version"] = "" }); // take the banner back
-                if (result.Staged != null)
-                    PostStagedUpdate(result.Staged, installed!);
+                if (result.Ready != null)
+                    PostReadyUpdate(result.Ready);
                 else if (force && result.Error != null)
                     PostSystemNote("Auto-update: " + result.Error);
             }).Task.Forget();
         }
 
-        /// <summary>"Restart now" in the update banner: mark the staged update for relaunch and close
-        /// Visual Studio the normal way (unsaved files are still prompted for). The shutdown hook starts
-        /// the installer, which restarts VS when it is done.</summary>
+        /// <summary>"Restart now" in the update banner: closes the program, installs the update and starts it again.</summary>
         private void HandleUpdateRestart()
         {
             ThreadHelper.ThrowIfNotOnUIThread();
-            var installed = CodeAstrogatorPackage.InstalledVersion() ?? "";
-            var pending = ExtensionUpdater.ReadPending();
-            if (pending == null || !ExtensionUpdater.IsNewer(pending.Version, installed))
+            if (_package.GetReadyUpdate() == null)
             {
                 PostSystemNote("There is no downloaded update to install.");
                 return;
             }
-            pending.Relaunch = true;
             try
             {
-                ExtensionUpdater.WritePending(ExtensionUpdater.DefaultUpdatesDir, pending);
-                if (Package.GetGlobalService(typeof(DTE)) is DTE2 dte)
-                    dte.ExecuteCommand("File.Exit");
+                _package.RestartForUpdate();
             }
             catch (Exception ex)
             {
-                PostSystemNote("Could not close Visual Studio for the update: " + ex.Message
-                               + " — it installs the next time you close Visual Studio.");
+                PostSystemNote("Could not close " + AppInfo.HostName + " for the update: " + ex.Message
+                               + " — it installs the next time you close " + AppInfo.HostName + ".");
             }
         }
 
@@ -1826,35 +1762,17 @@ namespace CodeAstrogator.Bridge
             });
         }
 
-        private static string? _installedVersion;
-        /// <summary>Installed extension version, read from the deployed extension.vsixmanifest
-        /// (Identity/@Version) next to the assembly. Cached; falls back to the assembly version.</summary>
-        private static string GetInstalledVersion()
+        private string? _installedVersion;
+        /// <summary>Installed version (cached); falls back to the assembly version.</summary>
+        private string GetInstalledVersion()
         {
-            if (_installedVersion != null)
-                return _installedVersion;
-            try
-            {
-                var dir = System.IO.Path.GetDirectoryName(typeof(WebViewBridge).Assembly.Location) ?? "";
-                var manifest = System.IO.Path.Combine(dir, "extension.vsixmanifest");
-                if (System.IO.File.Exists(manifest))
-                {
-                    var doc = System.Xml.Linq.XDocument.Load(manifest);
-                    var identity = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "Identity");
-                    var v = identity?.Attribute("Version")?.Value;
-                    if (!string.IsNullOrEmpty(v))
-                        return _installedVersion = v!;
-                }
-            }
+            if (!string.IsNullOrEmpty(_installedVersion))
+                return _installedVersion!;
+            try { _installedVersion = _package.InstalledVersion; }
             catch { /* fall back below */ }
-            try
-            {
-                var v = typeof(WebViewBridge).Assembly.GetName().Version?.ToString();
-                if (!string.IsNullOrEmpty(v))
-                    return _installedVersion = v!;
-            }
-            catch { }
-            return _installedVersion = "";
+            if (string.IsNullOrEmpty(_installedVersion))
+                _installedVersion = typeof(WebViewBridge).Assembly.GetName().Version?.ToString();
+            return _installedVersion ?? "";
         }
 
         /// <summary>A dim system note for something that concerns the whole window (update, settings, workspace):

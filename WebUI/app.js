@@ -395,6 +395,8 @@
 
   let bannersEvaluated = false; // run the consent/fetch flow at most once per window load
   let appVersion = "";          // installed extension version (from session.init)
+  let hostName = "Visual Studio"; // the program around the panel, as texts name it (session.init)
+  let hasEditor = true;         // false in the standalone app: no inline review, no "Insert into editor"
   let stagedUpdateVersion = ""; // set by update.staged — a downloaded update owns the update banner
 
   // localStorage cache (persists across window opens via the fixed WebView2 user-data folder).
@@ -449,8 +451,13 @@
     if (cfg.to) { const t = Date.parse(cfg.to); if (!isNaN(t) && now > t) return false; }
     return true;
   }
+  /** The announcement meant for this program: notice.json has one block for the extension and one for the app. */
+  function noticeForHost(file) {
+    return (file && file[hasEditor ? "extension" : "standalone"]) || null;
+  }
   // Returns true when a banner is now shown (the manual "Check now" reports that back).
-  function renderNotice(cfg) {
+  function renderNotice(file) {
+    const cfg = noticeForHost(file);
     if (!noticeBanner || !noticeText || !cfg || cfg.enabled !== true) return false;
     if (!noticeWithinWindow(cfg)) return false; // outside the scheduled from/to window
     const title = typeof cfg.title === "string" ? cfg.title.trim() : "";
@@ -533,15 +540,16 @@
     strong.textContent = "Update ready";
     updateText.appendChild(strong);
     updateText.appendChild(document.createTextNode(
-      " Version " + m.version + " is downloaded and installs when you close Visual Studio. "));
+      " Version " + m.version + " is downloaded and installs when you close " + hostName + ". "));
     const restart = el("button", "notice-action", "Restart now");
-    restart.title = "Close Visual Studio, install the update and start it again (you are asked about unsaved files as usual)";
+    restart.title = "Close " + hostName + ", install the update and start it again"
+      + (hasEditor ? " (you are asked about unsaved files as usual)" : "");
     restart.addEventListener("click", () => {
       restart.disabled = true;
-      restart.textContent = "Closing Visual Studio…";
+      restart.textContent = "Closing " + hostName + "…";
       post("update.restart");
     });
-    // Link first, then the action — "Restart now" closes Visual Studio, so it comes last.
+    // Link first, then the action — "Restart now" closes the program, so it comes last.
     if (m.url && /^https?:\/\//i.test(m.url)) {
       const a = document.createElement("a");
       a.href = m.url; a.target = "_blank"; a.rel = "noopener noreferrer";
@@ -570,7 +578,8 @@
     let message;
     if (isNotice) {
       const shown = renderNotice(fetched);
-      const title = typeof fetched.title === "string" ? fetched.title.trim() : "";
+      const notice = noticeForHost(fetched);
+      const title = notice && typeof notice.title === "string" ? notice.title.trim() : "";
       message = shown
         ? "Announcement found" + (title ? ": “" + title + "”" : "") + " — shown at the top of the chat."
         : "No current announcement.";
@@ -579,7 +588,7 @@
       const shown = renderUpdate(fetched);
       if (!remote) message = "No published release found.";
       else if (stagedUpdateVersion && stagedUpdateVersion === remote)
-        message = "Version " + remote + " is downloaded — it installs when you close Visual Studio.";
+        message = "Version " + remote + " is downloaded — it installs when you close " + hostName + ".";
       else if (shown) message = "Version " + remote + " is available (you have " + appVersion + ") — shown at the top of the chat.";
       else message = "Up to date — the latest release is " + remote + (appVersion ? ", you have " + appVersion : "") + ".";
     }
@@ -633,7 +642,7 @@
       s.modelsDecided ? !!s.modelsEnabled : true);
     // Auto-update is on by default (pre-ticked); the host only acts on it once this popup was answered.
     const aup = consentRow(
-      "Install updates automatically when Visual Studio closes (downloads the release from the project's GitHub)",
+      "Install updates automatically when " + hostName + " closes (downloads the release from the project's GitHub)",
       s.autoUpdateDecided ? !!s.autoUpdateEnabled : true);
     modal.appendChild(ann.row);
     modal.appendChild(upd.row);
@@ -843,6 +852,7 @@
       case "slash.commands": return onSlashCommands(m.commands || []);
       case "remote.state": return applyRemoteState(m);
       case "activeFile": return applyActiveFile(m);
+      case "folder.state": return applyFolderState(m);
       case "composer.append": return appendToComposer(m.text);
       case "prompt.suggestion": return onPromptSuggestion(m.text);
       case "context.usage": return onContextUsage(m);
@@ -1081,6 +1091,8 @@
     if (m.autoAcceptCommands !== undefined) state.autoAcceptCommands = !!m.autoAcceptCommands;
     if (m.reviewEditsInEditor !== undefined) state.reviewEditsInEditor = !!m.reviewEditsInEditor;
     if (m.reviewEditsAtTurnEnd !== undefined) state.reviewEditsAtTurnEnd = !!m.reviewEditsAtTurnEnd;
+    if (m.hostName) hostName = m.hostName;
+    if (m.hasEditor !== undefined) hasEditor = !!m.hasEditor;
     clearTurnReview(); // fresh session view → drop any pending changed-files review (host re-posts on reload)
     state.cwd = m.cwd || "";
     state.tokens = m.tokens || 0;
@@ -3564,14 +3576,17 @@
     }
   }
 
-  // Small icon button that opens `path` in the Visual Studio editor (host handles editor.openFile).
+  /** What a click on a file does, for tooltips. */
+  function openInLabel() { return hasEditor ? "Open in " + hostName : "Open in your editor"; }
+
+  // Small icon button that opens `path` in the editor (host handles editor.openFile).
   // Returns null when there is no path, so callers can append the result unconditionally.
   function openFileButton(path) {
     if (!path) return null;
     const btn = el("button", "open-file-btn");
     btn.type = "button";
-    btn.title = "Open in Visual Studio";
-    btn.setAttribute("aria-label", "Open in Visual Studio");
+    btn.title = openInLabel();
+    btn.setAttribute("aria-label", btn.title);
     btn.appendChild(svg('<path d="M14 4h6v6M20 4l-9 9M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5"/>', { width: 13, height: 13 }));
     btn.addEventListener("click", (e) => {
       e.stopPropagation(); // don't toggle the card's collapse/expand
@@ -3912,15 +3927,30 @@
   // read-only by reusing the "answered" styling, but with an "Expired" summary and no answer sent.
   function expireQuestionCard(requestId) {
     const card = T.inner.querySelector('.q-card[data-request-id="' + cssEscape(requestId) + '"]');
-    if (!card || card.classList.contains("answered")) return;
-    card.classList.add("answered", "expired"); // answered → collapses + disables the options/input
+    if (card) closeUnansweredQuestion(card, "expired", "Expired — no answer");
+  }
+  function closeUnansweredQuestion(card, stateClass, summaryText) {
+    if (card.classList.contains("answered")) return;
+    card.classList.add("answered", stateClass); // answered → collapses + disables the options/input
     card.classList.remove("expanded");
-    const title = card.querySelector(".q-title");
-    if (title) title.textContent = "Claude asked";
-    const summary = card.querySelector(".q-summary");
-    if (summary) summary.textContent = "Expired — no answer";
+    card.querySelectorAll("textarea").forEach((t) => { t.disabled = true; });
+    card.querySelector(".q-title").textContent = "Claude asked";
+    card.querySelector(".q-summary").textContent = summaryText;
     const acts = card.querySelector(".q-actions");
     if (acts) acts.remove();
+  }
+
+  const QUESTION_CANCELLED = "Cancelled — no answer";
+  // ✕ on an open question: no answer goes out and the turn ends (the host stops it like the stop button does), so the
+  // user can write what they want instead. A queued prompt stays in the input, as after Stop.
+  function cancelQuestion(card, requestId) {
+    if (card.classList.contains("answered")) return;
+    closeUnansweredQuestion(card, "cancelled", QUESTION_CANCELLED);
+    state.pendingPermissions.delete(requestId);
+    T.stopRequested = true;
+    post("question.cancel", { requestId });
+    updateSendEnabled();
+    input.focus();
   }
 
   // -------------------------------------------------------------------------
@@ -3935,19 +3965,29 @@
     btn.setAttribute("aria-pressed", on ? "true" : "false");
   }
 
-  function buildQuestionCard(requestId, questions, prefilled) {
+  function buildQuestionCard(requestId, questions, prefilled, cancelled) {
     const answered = !!prefilled;
     const card = el("div", "q-card");
     card.dataset.requestId = requestId;
     if (answered) card.classList.add("answered");
+    if (cancelled) card.classList.add("cancelled");
 
     // collapsible header (like permission cards): chevron + title + answer summary
     const head = el("div", "q-head");
     head.appendChild(el("span", "q-chevron", "▸"));
     head.appendChild(el("span", "q-title", answered ? "Claude asked" : "Claude is asking"));
     const summaryEl = el("span", "q-summary");
-    if (answered) summaryEl.textContent = summarizeQuestionAnswers(prefilled);
+    if (answered) summaryEl.textContent = cancelled ? QUESTION_CANCELLED : summarizeQuestionAnswers(prefilled);
     head.appendChild(summaryEl);
+    if (!answered) {
+      const cancelBtn = el("button", "notice-close q-cancel"); // hidden by CSS once the card is settled
+      cancelBtn.type = "button";
+      cancelBtn.title = "Cancel the question and stop the turn";
+      cancelBtn.setAttribute("aria-label", cancelBtn.title);
+      cancelBtn.innerHTML = noticeClose.innerHTML; // the ✕ icon of the banners
+      cancelBtn.addEventListener("click", (e) => { e.stopPropagation(); cancelQuestion(card, requestId); });
+      head.appendChild(cancelBtn);
+    }
     head.addEventListener("click", () => {
       if (!card.classList.contains("answered")) return;
       card.classList.toggle("expanded");
@@ -4636,7 +4676,7 @@
         break;
       }
       case "question": {
-        const card = buildQuestionCard(msg.id, msg.questions || [], msg.answers || []);
+        const card = buildQuestionCard(msg.id, msg.questions || [], msg.answers || [], msg.status === "cancelled");
         T.inner.appendChild(card);
         break;
       }
@@ -5074,7 +5114,7 @@
     node.classList.add("file-link");
     node.setAttribute("role", "link");
     node.tabIndex = 0;
-    node.title = hit.path + (hit.line ? ":" + hit.line : "") + (hit.isDir ? "\nOpen the folder" : "\nOpen in Visual Studio");
+    node.title = hit.path + (hit.line ? ":" + hit.line : "") + (hit.isDir ? "\nOpen the folder" : "\n" + openInLabel());
     node.fileHit = hit;
   }
 
@@ -5104,7 +5144,7 @@
     const insertBtn = el("button", "code-btn", "Insert into editor");
     insertBtn.addEventListener("click", () => post("editor.insert", { text: code }));
     head.appendChild(copyBtn);
-    head.appendChild(insertBtn);
+    if (hasEditor) head.appendChild(insertBtn);
     block.appendChild(head);
     const pre = el("pre");
     pre.innerHTML = highlight(code, lang);   // highlight builds escaped, tokenized HTML
@@ -5358,7 +5398,7 @@
   function focusApproval(card) {
     card.scrollIntoView({ block: card.offsetHeight < transcript.clientHeight ? "center" : "end" });
     if (card.classList.contains("q-card")) {
-      const first = card.querySelector("button:not(:disabled), input, textarea");
+      const first = card.querySelector(".q-body").querySelector("button:not(:disabled), input, textarea"); // not the ✕
       if (first) first.focus({ preventScroll: true });
       return;
     }
@@ -7333,7 +7373,7 @@
     const servers = data.servers || [];
     const bar = el("div", "manage-filter");
     bar.appendChild(el("span", "manage-dim manage-grow",
-      "Prompts from Visual Studio load project servers without asking — reject one to keep it out."));
+      "Prompts from " + hostName + " load project servers without asking — reject one to keep it out."));
     const add = el("button", "modal-btn manage-small", "Add server…");
     add.addEventListener("click", openAddMcpDialog);
     bar.appendChild(add);
@@ -7980,6 +8020,81 @@
     });
   }
 
+  // ---- standalone app: the open folder (gear popover; Visual Studio sends no folder.state) ----
+  let folderState = null;       // { folder, recent: [path] }
+  let folderListOpen = false;   // the recent folders are unfolded
+  function applyFolderState(m) {
+    folderState = { folder: m.folder || "", recent: m.recent || [] };
+    const shown = document.querySelector(".folder-section");
+    if (shown) shown.replaceWith(buildFolderSection());
+  }
+  function folderName(path) { return path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path; }
+  function folderInfo(path) {
+    const info = el("span", "folder-info");
+    info.appendChild(el("span", "folder-name", folderName(path)));
+    info.appendChild(el("span", "folder-path", path));
+    return info;
+  }
+  function buildFolderSection() {
+    const wrap = el("div", "folder-section");
+    wrap.appendChild(el("div", "appearance-title", "Folder"));
+    const run = (type, payload) => () => { closeAllOverlays(); post(type, payload || {}); };
+
+    const recent = folderState.recent;
+    const current = el("div", "folder-current");
+    const reveal = el("button", "folder-reveal");
+    reveal.title = folderState.folder + "\nShow in Explorer";
+    reveal.appendChild(folderInfo(folderState.folder));
+    reveal.addEventListener("click", run("folder.reveal"));
+    current.appendChild(reveal);
+    wrap.appendChild(current);
+    if (recent.length) {
+      const list = el("div", "folder-recent");
+      recent.forEach((path) => {
+        const b = el("button", "menu-item folder-item");
+        b.title = path;
+        b.appendChild(folderInfo(path));
+        b.addEventListener("click", run("folder.open", { path }));
+        list.appendChild(b);
+      });
+      wrap.appendChild(list);
+      const chevron = el("button", "folder-chevron");
+      chevron.appendChild(el("span", "", "▾"));
+      chevron.title = "Recent folders";
+      chevron.setAttribute("aria-label", "Recent folders");
+      current.appendChild(chevron);
+      const show = () => {
+        list.hidden = !folderListOpen;
+        chevron.setAttribute("aria-expanded", folderListOpen ? "true" : "false");
+      };
+      chevron.addEventListener("click", (e) => {
+        e.stopPropagation();
+        folderListOpen = !folderListOpen;
+        show();
+        if (openOverlay && openOverlay.reposition) openOverlay.reposition();
+      });
+      show();
+    }
+
+    [["Open folder…", "folder.open", "Ctrl+O"], ["New window", "folder.newWindow", "Ctrl+Shift+N"]]
+      .forEach(([label, type, keys]) => {
+        const b = el("button", "menu-item appearance-options-link", label);
+        b.appendChild(el("span", "mi-sub", keys));
+        b.addEventListener("click", run(type));
+        wrap.appendChild(b);
+      });
+    wrap.appendChild(el("div", "appearance-divider"));
+    return wrap;
+  }
+  document.addEventListener("keydown", (e) => {
+    if (!folderState || !e.ctrlKey || e.altKey || e.metaKey) return;
+    const key = e.key.toLowerCase();
+    const type = key === "o" && !e.shiftKey ? "folder.open" : key === "n" && e.shiftKey ? "folder.newWindow" : "";
+    if (!type) return;
+    e.preventDefault(); // else the browser's own dialog / window
+    if (!e.repeat) post(type, {});
+  });
+
   // the gear popover's account section
   function buildAccountSection() {
     const wrap = el("div", "account-section");
@@ -8014,6 +8129,11 @@
 
   $("btn-settings").addEventListener("click", function () {
     const pop = el("div", "popover appearance-pop");
+    if (folderState) {
+      folderListOpen = false;
+      pop.appendChild(buildFolderSection());
+      post("folder.refresh"); // other windows may have opened folders meanwhile
+    }
     pop.appendChild(buildAccountSection());
     pop.appendChild(el("div", "appearance-title", "Appearance"));
     const seg = el("div", "segmented");
@@ -8553,6 +8673,11 @@
       ],
     };
 
+    if (!hasEditor) { // both reviews happen in the code editor
+      subToggles.acceptEdits.pop();
+      delete subToggles.ask;
+    }
+
     const perms = [
       ["ask", "Ask before edits", "Claude asks for your approval before each file edit and command."],
       ["acceptEdits", "Auto-accept edits", "File edits apply automatically; commands and questions still ask."],
@@ -9040,6 +9165,7 @@
           sendIn("permission.result", { requestId: msg.requestId, status: "applied" }, 1100);
           return;
         case "permission.decision": return onDecision(msg);
+        case "question.cancel": return onStop();
         case "question.answer":
           // Reproduce the host: the answer is delivered to the CLI as an MCP *deny* (answer text as
           // the message), so the tool_result comes back is_error → an errored tool.result. With the

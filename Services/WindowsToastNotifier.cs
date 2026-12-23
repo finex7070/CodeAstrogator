@@ -26,9 +26,16 @@ namespace CodeAstrogator.Services
     /// </summary>
     internal sealed class WindowsToastNotifier
     {
-        public const string AppId = "CodeAstrogator.Chat";
+        private static string AppId => AppInfo.DataFolderName + ".Chat";
         private const string Group = "codeastrogator";
+#if NETFRAMEWORK
         private const string WinRt = ", Windows.UI.Notifications, ContentType=WindowsRuntime";
+        private const string WinRtXml = ", Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime";
+#else
+        // .NET 5+ has no built-in WinRT: the types come from the projection assembly the target framework brings along
+        private const string WinRt = ", Microsoft.Windows.SDK.NET";
+        private const string WinRtXml = WinRt;
+#endif
 
         private readonly Action<string?> _onActivated;
         private readonly Action<string> _onError;
@@ -126,7 +133,7 @@ namespace CodeAstrogator.Services
             _toastType = Type.GetType("Windows.UI.Notifications.ToastNotification" + WinRt, throwOnError: true);
             _notifierType = Type.GetType("Windows.UI.Notifications.ToastNotifier" + WinRt, throwOnError: true);
             _historyType = Type.GetType("Windows.UI.Notifications.ToastNotificationHistory" + WinRt, throwOnError: true);
-            _xmlType = Type.GetType("Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime",
+            _xmlType = Type.GetType("Windows.Data.Xml.Dom.XmlDocument" + WinRtXml,
                 throwOnError: true);
             RegisterAppId();
             _initialized = true;
@@ -187,9 +194,9 @@ namespace CodeAstrogator.Services
 
         private static readonly uint CurrentProcessId = (uint)Process.GetCurrentProcess().Id;
 
-        /// <summary>True when a Visual Studio window (main window, floating tool window, dialog) is the active
+        /// <summary>True when a window of this process (main window, floating tool window, dialog) is the active
         /// window — the user is looking at it, so a notification would only be noise.</summary>
-        public static bool IsVisualStudioForeground()
+        public static bool IsOwnWindowForeground()
         {
             var hwnd = GetForegroundWindow();
             if (hwnd == IntPtr.Zero)

@@ -424,9 +424,7 @@ namespace CodeAstrogator.Core
 
         private string WriteMcpConfig(int port, string authToken)
         {
-            var dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "CodeAstrogator");
+            var dir = AppInfo.DataDir;
             Directory.CreateDirectory(dir);
             var path = Path.Combine(dir, "mcp-permission-" + port + ".json");
             File.WriteAllText(path, BuildMcpConfig(port, authToken, ToolTimeoutMs).ToString(Formatting.None));

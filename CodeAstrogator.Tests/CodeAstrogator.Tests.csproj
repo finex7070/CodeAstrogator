@@ -18,6 +18,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- The standalone app's own logic (no WPF, no Velopack) is tested here as well. -->
+    <Compile Include="..\Standalone\EditorCommand.cs;..\Standalone\JsonSettingsBackend.cs;..\Standalone\StableHash.cs" LinkBase="Standalone" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- ExtensionUpdaterTests build small VSIX (zip) files. -->
     <Reference Include="System.IO.Compression" />
     <Reference Include="System.IO.Compression.FileSystem" />

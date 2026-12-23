@@ -19,7 +19,7 @@ namespace CodeAstrogator.Bridge
     /// </summary>
     internal sealed class AuthController : IDisposable
     {
-        private readonly CodeAstrogatorPackage _package;
+        private readonly ChatHost _package;
         private readonly Action<JObject> _post;
         private readonly Func<string?> _busyReason;     // why signing out must wait (a turn / remote session runs)
         private readonly Action _onAccountChanged;      // signed in / out → usage meters, plan label, …
@@ -28,7 +28,7 @@ namespace CodeAstrogator.Bridge
         private int _statusSeq;                         // newest status probe wins
         private bool _disposed;
 
-        public AuthController(CodeAstrogatorPackage package, Action<JObject> post, Func<string?> busyReason,
+        public AuthController(ChatHost package, Action<JObject> post, Func<string?> busyReason,
             Action onAccountChanged)
         {
             _package = package;

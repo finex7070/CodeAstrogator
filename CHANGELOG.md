@@ -4,6 +4,13 @@ All notable changes to Code Astrogator are documented in this file.
 
 ---
 
+## [2.0.2] – 2026-12-23
+
+### Added
+- **Code Astrogator without Visual Studio.** The same chat is now also a Windows app of its own, with an installer and a portable version: start it and open a project folder. Files open in Visual Studio Code or in the editor you enter in the settings. The app keeps its own chats and settings, separate from the extension, and can update itself.
+- **Cancel a question.** Questions from Claude have an ✕ at the top right. It closes the question without an answer and stops the turn, so you can write what you want instead.
+- **Announcements per program.** An announcement can now be meant for the extension only, for the app only, or have a different text in each.
+
 ## [2.0.1] – 2026-12-23
 
 ### Added

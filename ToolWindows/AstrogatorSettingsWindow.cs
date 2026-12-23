@@ -29,7 +29,8 @@ namespace CodeAstrogator.ToolWindows
     /// </summary>
     internal sealed class AstrogatorSettingsWindow : DialogWindow
     {
-        private readonly CodeAstrogatorPackage _package;
+        private static string Host => Core.AppInfo.HostName; // in texts
+        private readonly Bridge.ChatHost _package;
         private readonly AstrogatorOptions _current;  // the package's live options — popover-managed values are carried over
         private readonly AstrogatorOptions _original; // as they were when the window opened (Cancel restores it)
 
@@ -40,6 +41,7 @@ namespace CodeAstrogator.ToolWindows
         private bool _dirty;     // something was changed — only then does closing apply (and mark the consents decided)
 
         private readonly TextBox _exePath;
+        private readonly TextBox _editorCommand; // shown where the chat has no editor of its own (standalone app)
         private readonly ObservableCollection<PatternItem> _patterns = new ObservableCollection<PatternItem>();
         private readonly DataGrid _autoApprove;
         private readonly Button _removePattern;
@@ -119,7 +121,7 @@ namespace CodeAstrogator.ToolWindows
         private const string FilterModeBlacklist = "Blacklist — skip these extensions";
         private const string FilterModeWhitelist = "Whitelist — snapshot only these extensions";
 
-        public AstrogatorSettingsWindow(CodeAstrogatorPackage package, AstrogatorOptions current)
+        public AstrogatorSettingsWindow(Bridge.ChatHost package, AstrogatorOptions current)
         {
             _package = package;
             _current = current;
@@ -162,6 +164,7 @@ namespace CodeAstrogator.ToolWindows
             SetResourceReference(ForegroundProperty, VsBrushes.WindowTextKey);
 
             _exePath = MakeTextBox();
+            _editorCommand = MakeTextBox();
             _removePattern = MakeButton("Remove", minWidth: 90);
             _autoApprove = MakeItemGrid(_patterns, "Command / tool pattern", _removePattern);
             // while typing, too; deferred, so that the binding has taken over the text
@@ -183,7 +186,7 @@ namespace CodeAstrogator.ToolWindows
             _userColor.IsEditable = true; // a typed #rrggbb is a custom color
             _bubbleIntensity = MakeCombo(BubbleLabels);
             _colorBlindDiffs = MakeCheck("Color-blind friendly diffs: blue for added and orange for removed lines, in the panel "
-                + "and in the inline editor review (instead of green and red)", new Thickness(0, 8, 0, 0));
+                + (_package.HasEditor ? "and in the inline editor review " : "") + "(instead of green and red)", new Thickness(0, 8, 0, 0));
             _messageTimestamps = MakeCheck("Always show date and time on messages (otherwise only when you hover over one)",
                 new Thickness(0, 8, 0, 0));
             _rocketStage = MakeCheck("Show the rocket and the astronaut above the input (off = a plain line while Claude works)",
@@ -193,8 +196,8 @@ namespace CodeAstrogator.ToolWindows
             _rocketStage.Unchecked += (_, __) => _seasonalEvents.IsEnabled = false;
             _restore = MakeCheck("Open the last chat when the chat window opens (off = start with a new one)", new Thickness(0, 8, 0, 0));
             _promptSuggestions = MakeCheck("Suggest the next prompt after each turn (shown as grey text in the empty input; Tab takes it over). Costs one extra, mostly cached request per turn", new Thickness(0, 8, 0, 0));
-            _toasts = MakeCheck("Show a Windows notification when Claude finishes a turn or needs you (a permission prompt, a question, a plan to approve). Clicking it brings Visual Studio to the front", new Thickness(0, 8, 0, 0));
-            _toastsInactiveOnly = MakeCheck("Only while Visual Studio is not the active window", new Thickness(20, 6, 0, 0));
+            _toasts = MakeCheck("Show a Windows notification when Claude finishes a turn or needs you (a permission prompt, a question, a plan to approve). Clicking it brings " + Host + " to the front", new Thickness(0, 8, 0, 0));
+            _toastsInactiveOnly = MakeCheck("Only while " + Host + " is not the active window", new Thickness(20, 6, 0, 0));
             _toasts.Checked += (_, __) => _toastsInactiveOnly.IsEnabled = true;
             _toasts.Unchecked += (_, __) => _toastsInactiveOnly.IsEnabled = false;
             _autoAdd = MakeCheck("Reference the active editor file in each prompt", new Thickness(0, 8, 0, 0));
@@ -204,7 +207,7 @@ namespace CodeAstrogator.ToolWindows
             _autoAdd.Unchecked += (_, __) => { _includeLines.IsEnabled = false; _activeFileDefault.IsEnabled = false; };
             _noticeFetch = MakeCheck("Periodically check the project's GitHub for announcements and show them as a banner (makes a network request)", new Thickness(0, 8, 0, 0));
             _updateCheck = MakeCheck("Notify me about new versions (checks the project's GitHub for updates and shows a banner)", new Thickness(0, 8, 0, 0));
-            _autoUpdate = MakeCheck("Install updates automatically: download new releases from the project's GitHub and install them when Visual Studio closes (checked at most every 3 h)", new Thickness(20, 6, 0, 0));
+            _autoUpdate = MakeCheck("Install updates automatically: download new releases from the project's GitHub and install them when " + Host + " closes (checked at most every 3 h)", new Thickness(20, 6, 0, 0));
             _modelCatalogFetch = MakeCheck("Keep the model list up to date from the project's GitHub, so newly released Claude models appear in the picker without an extension update (checked at most every 12 h; off = the list shipped with this version is used)", new Thickness(0, 8, 0, 0));
             _promptTimeout = MakeTextBox();
             _promptTimeout.HorizontalAlignment = HorizontalAlignment.Left;
@@ -270,18 +273,20 @@ namespace CodeAstrogator.ToolWindows
                     + "and command output. The size multiplies every text's normal size."),
                 Labeled("Your own fonts (.ttf, .otf, .woff, .woff2):", _fontList),
                 FontButtons(),
-                Hint("Fonts added here appear in the UI and Code lists above. They are copied into the extension's "
+                Hint("Fonts added here appear in the UI and Code lists above. They are copied into Code Astrogator's "
                     + "folder, so the original file can be moved.")));
 
             var middle = new StackPanel();
-            middle.Children.Add(Section("Behavior",
-                _restore, _promptSuggestions, _toasts, _toastsInactiveOnly, _autoAdd, _includeLines, _activeFileDefault));
+            var behavior = new List<UIElement> { _restore, _promptSuggestions, _toasts, _toastsInactiveOnly };
+            if (_package.HasEditor)
+                behavior.AddRange(new[] { _autoAdd, _includeLines, _activeFileDefault });
+            middle.Children.Add(Section("Behavior", behavior.ToArray()));
             middle.Children.Add(Section("History & storage",
                 Labeled("Move chats from the history to the archive after (without activity):", _archiveAfter),
                 Labeled("Delete chats for good after:", _deleteAfter),
                 _deleteAfterHint,
                 Labeled(
-                    "Automatically delete pasted images older than (files under …\\CodeAstrogator\\pasted):",
+                    "Automatically delete pasted images older than (files under …\\" + Core.AppInfo.DataFolderName + "\\pasted):",
                     _pastedRetention)));
             middle.Children.Add(Section("Permissions",
                 Labeled(
@@ -299,7 +304,7 @@ namespace CodeAstrogator.ToolWindows
             var checkpointItems = new List<UIElement> { _checkpoints };
             if (!gitAvailable)
                 checkpointItems.Add(Hint("Git was not found on PATH — checkpoints are unavailable. "
-                    + "Install Git for Windows and restart Visual Studio."));
+                    + "Install Git for Windows and restart " + Host + "."));
             checkpointItems.Add(Labeled(
                 $"Skip files larger than (MB, 0 = no limit, max {AstrogatorOptions.MaxCheckpointFileMb}):",
                 _checkpointMaxMb));
@@ -316,6 +321,11 @@ namespace CodeAstrogator.ToolWindows
             right.Children.Add(Section("Checkpoints (rewind)", checkpointItems.ToArray()));
             right.Children.Add(Section("Claude CLI",
                 Labeled("Claude executable path (optional override; empty = resolve automatically):", WithBrowse(_exePath))));
+            if (!_package.HasEditor)
+                right.Children.Add(Section("Your editor",
+                    Labeled("Command that opens a source file (empty = Visual Studio Code if installed, else Notepad):", _editorCommand),
+                    Hint("An .exe with its arguments; {file}, {line} and {column} are filled in. Example: "
+                        + "\"C:\\Tools\\MyEditor\\editor.exe\" \"{file}\" --line {line}")));
 
             var columns = new Grid { Margin = new Thickness(16) };
             columns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -415,6 +425,7 @@ namespace CodeAstrogator.ToolWindows
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             _exePath.Text = o.ClaudeExecutablePath ?? "";
+            _editorCommand.Text = o.EditorCommand ?? "";
             _patterns.Clear();
             foreach (var line in o.AutoApprovePatterns ?? new System.Collections.Generic.List<string>())
             {
@@ -527,7 +538,7 @@ namespace CodeAstrogator.ToolWindows
         }
 
         /// <summary>Builds the options from the controls and applies + persists them. <paramref name="preview"/> =
-        /// a live change while the window is open (see <see cref="CodeAstrogatorPackage.OptionsPreview"/>).</summary>
+        /// a live change while the window is open (see <see cref="Bridge.ChatHost.OptionsPreview"/>).</summary>
         private void ApplyAndPersist(bool preview)
         {
             ThreadHelper.ThrowIfNotOnUIThread();
@@ -545,6 +556,7 @@ namespace CodeAstrogator.ToolWindows
             var updated = new AstrogatorOptions
             {
                 ClaudeExecutablePath = _exePath.Text?.Trim() ?? "",
+                EditorCommand = _editorCommand.Text?.Trim() ?? "",
                 AutoApprovePatterns = patterns,
                 ThemeModeString = _current.ThemeModeString, // set in the gear popover only
                 LastSeenVersion = _current.LastSeenVersion, // set by the "What's new" popup only
@@ -716,7 +728,7 @@ namespace CodeAstrogator.ToolWindows
                 check.Checked += (_, __) => ScheduleApply();
                 check.Unchecked += (_, __) => ScheduleApply();
             }
-            foreach (var field in new Control[] { _exePath, _promptTimeout, _checkpointMaxMb, _userColor })
+            foreach (var field in new Control[] { _exePath, _editorCommand, _promptTimeout, _checkpointMaxMb, _userColor })
             {
                 var edited = false; // only typed text counts — merely tabbing through a field changes nothing
                 field.AddHandler(System.Windows.Controls.Primitives.TextBoxBase.TextChangedEvent,
